@@ -243,6 +243,19 @@ across your machines, a vendored link tree — and its links are packed without
 being listed. Rules that actually suppressed something come back in
 `no_link_report_applied`, so an empty `symlinks` list is never ambiguous.
 
+For one run, `lds pack create` takes the same four lists as repeatable flags:
+`--secret-glob <GLOB>`, `--cache-dir <GLOB>`, `--keep <GLOB>` and
+`--no-link-report <GLOB>`. They apply to that run and that root only — nothing
+is written to config — and combine with `[pack]` by the same rule: additions
+add, `keep` subtracts, and files it rescues from a secret rule are named in
+`kept_over_secret`. What was given on the command line is recorded in the
+manifest's `command_line_rules` (absent when there was none), so a reader can
+tell a standing rule from a one-off.
+
+```sh
+$ lds pack create --root proj --secret-glob '*.vault' --cache-dir dist
+```
+
 ```sh
 $ lds pack create --dry-run
 dry run: /home/u/proj -> proj-20260811-004500.pack (nothing written)

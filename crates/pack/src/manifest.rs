@@ -126,6 +126,41 @@ pub struct Manifest {
     /// this field existed, which read back as `None`.
     #[serde(default)]
     pub worktree_of: Option<WorktreeOrigin>,
+    /// Rules given for this one run (the command line), as opposed to the
+    /// operator's standing `[pack]` config.
+    ///
+    /// Written from the same value the scan was run with, so the rules that
+    /// were applied and the origin recorded here cannot diverge. Absent when
+    /// the run had none, and in archives written before this field existed.
+    #[serde(default, skip_serializing_if = "RuleSet::is_empty")]
+    pub command_line_rules: RuleSet,
+}
+
+/// The four rule lists, as recorded in the manifest.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleSet {
+    /// Extra secret globs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secret_globs: Vec<String>,
+    /// Extra cache directory globs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cache_dirs: Vec<String>,
+    /// Globs packed despite matching a secret or cache rule.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keep: Vec<String>,
+    /// Globs whose symlinks are left out of the link report.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub no_link_report: Vec<String>,
+}
+
+impl RuleSet {
+    /// Whether no list holds anything.
+    pub fn is_empty(&self) -> bool {
+        self.secret_globs.is_empty()
+            && self.cache_dirs.is_empty()
+            && self.keep.is_empty()
+            && self.no_link_report.is_empty()
+    }
 }
 
 /// The digest an archive's integrity trailer was computed with.
@@ -403,7 +438,25 @@ mod tests {
                 included: true,
             }],
             worktree_of: None,
+            command_line_rules: RuleSet::default(),
         }
+    }
+
+    /// An empty `command_line_rules` is not written; a filled one round-trips.
+    #[test]
+    fn test_command_line_rules_round_trip_and_skip_when_empty() {
+        let mut m = sample();
+        assert!(
+            !m.to_toml()
+                .expect("serialize")
+                .contains("command_line_rules")
+        );
+        m.command_line_rules.secret_globs = vec!["*.vault".to_string()];
+        let text = m.to_toml().expect("serialize");
+        assert!(text.contains("[command_line_rules]"), "{text}");
+        assert!(!text.contains("cache_dirs"), "{text}");
+        let parsed = Manifest::from_toml(&text).expect("parse");
+        assert_eq!(parsed.command_line_rules.secret_globs, ["*.vault"]);
     }
 
     /// A manifest survives a serialize / parse round trip with every field intact.

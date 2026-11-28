@@ -38,6 +38,13 @@ All notable changes to this project will be documented in this file.
   `attention`, except for a file whose only change is `replaced_since_scan`,
   which is recorded but needs nothing. A consistent snapshot of a live database
   remains the caller's job (#4)
+- `lds pack create` takes repeatable `--secret-glob`, `--cache-dir`, `--keep`
+  and `--no-link-report`, which add rules for that one run and root without
+  touching `config.toml`. They combine with `[pack]` by the same rule
+  (additions add, `keep` subtracts) and are recorded in the manifest's new
+  `command_line_rules` key, also returned by `pack create --json`, `pack
+  inspect --json` and the MCP results; the key is absent from the manifest when
+  no flag was given. The MCP `pack_create` tool is unchanged (#4)
 
 ### Changed
 

@@ -61,6 +61,30 @@ impl From<&Stats> for StatsOutput {
     }
 }
 
+/// The four rule lists given for one run (the command line).
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RuleSetOutput {
+    /// Extra secret globs.
+    pub secret_globs: Vec<String>,
+    /// Extra cache directory globs.
+    pub cache_dirs: Vec<String>,
+    /// Globs packed despite matching a secret or cache rule.
+    pub keep: Vec<String>,
+    /// Globs whose symlinks were left out of the link report.
+    pub no_link_report: Vec<String>,
+}
+
+impl From<&lds_pack::RuleSet> for RuleSetOutput {
+    fn from(r: &lds_pack::RuleSet) -> Self {
+        Self {
+            secret_globs: r.secret_globs.clone(),
+            cache_dirs: r.cache_dirs.clone(),
+            keep: r.keep.clone(),
+            no_link_report: r.no_link_report.clone(),
+        }
+    }
+}
+
 /// A path that was left out, with the reason.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct SkipOutput {
@@ -671,6 +695,9 @@ pub struct CreateOutput {
     pub no_link_report_applied: Vec<String>,
     /// Files a `keep` glob carried past the secret rules.
     pub kept_over_secret: Vec<KeptOverSecretOutput>,
+    /// Rules given on the command line for this one run, as the manifest
+    /// recorded them; every list empty when there were none.
+    pub command_line_rules: RuleSetOutput,
     /// True when `attention` is not empty: the one flag to branch on.
     pub needs_attention: bool,
     /// What to look at, one item per thing.
@@ -696,6 +723,7 @@ impl From<&CreateReport> for CreateOutput {
             worktree_of: m.worktree_of.as_ref().map(Into::into),
             no_link_report_applied: m.no_link_report_applied.clone(),
             kept_over_secret: m.kept_over_secret.iter().map(Into::into).collect(),
+            command_line_rules: (&m.command_line_rules).into(),
             needs_attention: report.outcome().needs_attention(),
             attention: attention_output(&report.attention),
         }
@@ -872,6 +900,9 @@ pub struct InspectOutput {
     pub no_link_report_applied: Vec<String>,
     /// Files a `keep` glob carried past the secret rules.
     pub kept_over_secret: Vec<KeptOverSecretOutput>,
+    /// Rules given on the command line for this one run, as the manifest
+    /// recorded them; every list empty when there were none.
+    pub command_line_rules: RuleSetOutput,
     /// Every packed path. Present only when it was asked for.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub files: Option<Vec<String>>,
@@ -920,6 +951,7 @@ impl InspectOutput {
             worktree_of: m.worktree_of.as_ref().map(Into::into),
             no_link_report_applied: m.no_link_report_applied.clone(),
             kept_over_secret: m.kept_over_secret.iter().map(Into::into).collect(),
+            command_line_rules: (&m.command_line_rules).into(),
             files: if include_files {
                 report.files.clone()
             } else {
@@ -1162,6 +1194,7 @@ mod tests {
                 symlinks: Vec::new(),
                 worktrees: Vec::new(),
                 worktree_of: None,
+                command_line_rules: Default::default(),
             }),
             outcome,
             attention: Vec::new(),
@@ -1428,6 +1461,7 @@ mod tests {
             "worktree_of",
             "no_link_report_applied",
             "kept_over_secret",
+            "command_line_rules",
         ] {
             assert!(json.get(key).is_some(), "lost `{key}`: {json}");
         }
@@ -1487,6 +1521,7 @@ mod tests {
             "worktree_of",
             "no_link_report_applied",
             "kept_over_secret",
+            "command_line_rules",
             "needs_attention",
             "attention",
         ]
@@ -1589,6 +1624,7 @@ mod tests {
             "no_link_report_applied",
             "kept_over_secret",
             // additions
+            "command_line_rules",
             "digest",
             "written",
             "changed_during_pack",

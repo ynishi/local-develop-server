@@ -579,3 +579,129 @@ fn test_bad_flag_exits_2() {
         assert_eq!(code(&result), 2, "{args:?}: {}", stderr(&result));
     }
 }
+
+/// `--secret-glob` applies to that run only: the file is left out and
+/// reported, the rule is recorded, and a later run without the flag carries it.
+#[test]
+fn test_secret_glob_applies_to_one_run_only() {
+    let sb = Sandbox::new();
+    let root = sb.project("proj", false);
+    fs::write(root.join("keys.vault"), "v\n").expect("write");
+    let a = sb.path("a.pack");
+
+    let result = sb.lds(&[
+        "pack",
+        "create",
+        "--root",
+        s(&root),
+        "-o",
+        s(&a),
+        "--secret-glob",
+        "*.vault",
+        "--json",
+    ]);
+    assert_eq!(code(&result), 0, "{}", stderr(&result));
+    let json: serde_json::Value = serde_json::from_str(&stdout(&result)).expect("json");
+    assert!(
+        json["skipped_secret"]
+            .as_array()
+            .expect("array")
+            .iter()
+            .any(|e| e["path"] == "keys.vault"),
+        "{json}"
+    );
+    assert_eq!(
+        json["command_line_rules"]["secret_globs"],
+        serde_json::json!(["*.vault"])
+    );
+    assert_eq!(json["command_line_rules"]["keep"], serde_json::json!([]));
+    assert!(
+        !packed_files(&sb, &a)
+            .iter()
+            .any(|p| p.ends_with("keys.vault"))
+    );
+
+    let b = sb.pack(&root, "b.pack");
+    assert!(
+        packed_files(&sb, &b)
+            .iter()
+            .any(|p| p.ends_with("keys.vault"))
+    );
+    let inspect = sb.lds(&["pack", "inspect", s(&b), "--json"]);
+    let json: serde_json::Value = serde_json::from_str(&stdout(&inspect)).expect("json");
+    assert_eq!(
+        json["command_line_rules"]["secret_globs"],
+        serde_json::json!([])
+    );
+}
+
+/// `--cache-dir` drops a directory for that run, and the text says why.
+#[test]
+fn test_cache_dir_flag_drops_directory_and_notes_it() {
+    let sb = Sandbox::new();
+    let root = sb.project("proj", false);
+    fs::create_dir_all(root.join("dist")).expect("mkdir");
+    fs::write(root.join("dist/out.js"), "x\n").expect("write");
+    let a = sb.path("a.pack");
+
+    let result = sb.lds(&[
+        "pack",
+        "create",
+        "--root",
+        s(&root),
+        "-o",
+        s(&a),
+        "--cache-dir",
+        "dist",
+    ]);
+    assert_eq!(code(&result), 0, "{}", stderr(&result));
+    let text = stdout(&result);
+    assert!(
+        text.contains("  (with rules from the command line)"),
+        "{text}"
+    );
+    assert!(!text.contains("config.toml"), "{text}");
+    assert!(!packed_files(&sb, &a).iter().any(|p| p.contains("dist/")));
+
+    let plain = sb.pack(&root, "b.pack");
+    assert!(
+        packed_files(&sb, &plain)
+            .iter()
+            .any(|p| p.ends_with("dist/out.js"))
+    );
+}
+
+/// Every path in the payload, from `inspect --json --files`.
+fn packed_files(sb: &Sandbox, archive: &Path) -> Vec<String> {
+    let result = sb.lds(&["pack", "inspect", s(archive), "--files", "--json"]);
+    let json: serde_json::Value = serde_json::from_str(&stdout(&result)).expect("json");
+    json["files"]
+        .as_array()
+        .expect("files")
+        .iter()
+        .map(|v| v.as_str().expect("str").to_string())
+        .collect()
+}
+
+/// A malformed command-line glob fails the run and names itself.
+#[test]
+fn test_bad_command_line_glob_fails() {
+    let sb = Sandbox::new();
+    let root = sb.project("proj", false);
+    let result = sb.lds(&[
+        "pack",
+        "create",
+        "--root",
+        s(&root),
+        "-o",
+        s(&sb.path("a.pack")),
+        "--secret-glob",
+        "bad[",
+    ]);
+    assert_eq!(code(&result), 1);
+    assert!(
+        format!("{:?}", stderr(&result)).contains("bad["),
+        "{}",
+        stderr(&result)
+    );
+}

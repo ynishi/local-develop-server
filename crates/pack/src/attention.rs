@@ -395,6 +395,7 @@ mod tests {
                 admin_path: "/parent/.git/worktrees/me".to_string(),
                 parent_root: "/parent".to_string(),
             }),
+            command_line_rules: Default::default(),
         }
     }
 
@@ -459,6 +460,7 @@ mod tests {
                 symlinks: Vec::new(),
                 worktrees: Vec::new(),
                 worktree_of: None,
+                command_line_rules: Default::default(),
             },
             trailer: TrailerState::Read(summary),
         }

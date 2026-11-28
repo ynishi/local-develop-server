@@ -96,7 +96,8 @@ pub use integrity::{
 };
 pub use manifest::{
     CacheRecord, DigestAlgorithm, KeptOverSecret, MANIFEST_NAME, Manifest, PACK_FORMAT_VERSION,
-    SkipRecord, SpecialKind, SpecialRecord, Stats, SymlinkRecord, WorktreeOrigin, WorktreeRecord,
+    RuleSet, SkipRecord, SpecialKind, SpecialRecord, Stats, SymlinkRecord, WorktreeOrigin,
+    WorktreeRecord,
 };
 pub use record::{PackRecord, TrailerState, TrailerSummary};
 pub use restore::{HardLinkRecord, RestoreOptions, RestoreReport, WorktreeConflict, restore};

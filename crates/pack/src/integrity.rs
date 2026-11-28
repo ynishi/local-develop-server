@@ -773,6 +773,7 @@ mod tests {
             symlinks: Vec::new(),
             worktrees: Vec::new(),
             worktree_of: None,
+            command_line_rules: Default::default(),
         }
     }
 

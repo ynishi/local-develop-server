@@ -12,6 +12,7 @@ use clap::{Parser, Subcommand};
 use lds_core::config::{Config, tilde_expand};
 use lds_pack::{
     Attention, CreateOptions, Manifest, Outcome, PackRules, RestoreOptions, RestoreReport,
+    RuleOverrides,
 };
 
 use crate::pack_report::{
@@ -61,6 +62,20 @@ pub enum PackAction {
         /// Report what would be packed and skipped, without writing an archive.
         #[arg(long)]
         dry_run: bool,
+        /// Treat files matching GLOB as secrets for this run only (repeatable).
+        #[arg(long = "secret-glob", value_name = "GLOB")]
+        secret_glob: Vec<String>,
+        /// Drop directories matching GLOB as caches for this run only (repeatable).
+        #[arg(long = "cache-dir", value_name = "GLOB")]
+        cache_dir: Vec<String>,
+        /// Pack files matching GLOB even if a secret or cache rule names them,
+        /// for this run only (repeatable).
+        #[arg(long = "keep", value_name = "GLOB")]
+        keep: Vec<String>,
+        /// Leave symlinks matching GLOB out of the link report for this run
+        /// only (repeatable).
+        #[arg(long = "no-link-report", value_name = "GLOB")]
+        no_link_report: Vec<String>,
         /// Print one JSON document (the same fields the MCP tool returns)
         /// instead of text.
         #[arg(long)]
@@ -273,9 +288,26 @@ fn handle_pack(action: PackAction) -> Result<u8> {
             out,
             level,
             dry_run,
+            secret_glob,
+            cache_dir,
+            keep,
+            no_link_report,
             json,
             exit_code: flag,
-        } => cmd_pack_create(root, out, level, dry_run, Format::of(json), flag),
+        } => cmd_pack_create(
+            root,
+            out,
+            level,
+            dry_run,
+            RuleOverrides {
+                secret_globs: secret_glob,
+                cache_dirs: cache_dir,
+                keep,
+                no_link_report,
+            },
+            Format::of(json),
+            flag,
+        ),
         PackAction::Restore {
             archive,
             into,
@@ -319,6 +351,7 @@ fn cmd_pack_create(
     out: Option<String>,
     level: i32,
     dry_run: bool,
+    invocation: RuleOverrides,
     format: Format,
     exit_flag: bool,
 ) -> Result<u8> {
@@ -332,8 +365,14 @@ fn cmd_pack_create(
         None => default_pack_name(&root),
     };
 
-    let rules = pack_rules_from_config()?;
-    let customized = rules.is_customized();
+    let global = overrides_from_config(&Config::load_or_default());
+    let rules = PackRules::layered(&global, &invocation)
+        .context("invalid [pack] configuration or command-line rule")?;
+    // The config line is about config alone, as it was before the flags
+    // existed (it counted only the three lists `is_customized` reports on).
+    let customized =
+        !global.secret_globs.is_empty() || !global.keep.is_empty() || !global.cache_dirs.is_empty();
+    let from_command_line = !invocation.is_empty();
 
     let mut opts = CreateOptions::new(&root, &out, env!("CARGO_PKG_VERSION"));
     opts.compression_level = level;
@@ -380,6 +419,9 @@ fn cmd_pack_create(
     if customized {
         println!("  (with [pack] overrides from config.toml)");
     }
+    if from_command_line {
+        println!("  (with rules from the command line)");
+    }
 
     print_manifest_notes(m);
 
@@ -391,16 +433,6 @@ fn cmd_pack_create(
         }
     }
     Ok(code)
-}
-
-/// Build classification rules from `[pack]` in `~/.config/lds/config.toml`.
-///
-/// A missing config leaves the built-in rules in force. A malformed glob is a
-/// hard error rather than a warning: silently dropping it would leave the
-/// operator believing a file is excluded when it is not.
-fn pack_rules_from_config() -> Result<PackRules> {
-    let overrides = overrides_from_config(&Config::load_or_default());
-    PackRules::new(&overrides).context("invalid [pack] configuration in config.toml")
 }
 
 /// `pack restore`: unpack, repair worktree pointers, report what needs attention.
@@ -697,7 +729,13 @@ fn print_manifest_notes(m: &Manifest) {
     }
 
     if !m.no_link_report_applied.is_empty() {
-        println!("\nlink reports suppressed by [pack] no_link_report:");
+        // The heading names config, as it always has, unless this run also
+        // took such a rule from the command line — then it names neither.
+        if m.command_line_rules.no_link_report.is_empty() {
+            println!("\nlink reports suppressed by [pack] no_link_report:");
+        } else {
+            println!("\nlink reports suppressed by no_link_report rules:");
+        }
         for glob in &m.no_link_report_applied {
             println!("  {glob}");
         }
@@ -724,6 +762,23 @@ fn print_manifest_notes(m: &Manifest) {
             println!("  {}  ({state})", w.name);
             if !w.included {
                 println!("    was at {}", w.source_path);
+            }
+        }
+    }
+
+    let cl = &m.command_line_rules;
+    if !cl.is_empty() {
+        println!("\nrules given on the command line for this run:");
+        // Said in words rather than as flag names, so the flags have one
+        // spelling — clap's.
+        for (what, list) in [
+            ("treated as a secret", &cl.secret_globs),
+            ("treated as a cache", &cl.cache_dirs),
+            ("kept despite a rule", &cl.keep),
+            ("links not reported", &cl.no_link_report),
+        ] {
+            for glob in list {
+                println!("  {glob}  ({what})");
             }
         }
     }

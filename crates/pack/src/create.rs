@@ -15,7 +15,9 @@ use sha2::{Digest, Sha256};
 
 use crate::attention::{self, Attention, Operation, Outcome};
 use crate::error::PackError;
-use crate::manifest::{DigestAlgorithm, MANIFEST_NAME, Manifest, PACK_FORMAT_VERSION, Stats};
+use crate::manifest::{
+    DigestAlgorithm, MANIFEST_NAME, Manifest, PACK_FORMAT_VERSION, RuleSet, Stats,
+};
 use crate::record::{PackRecord, TrailerState, TrailerSummary};
 use crate::rules::PackRules;
 use crate::scan::{self, Entry, EntryClass, EntryKind, FileId, Scan};
@@ -200,7 +202,7 @@ pub(crate) fn create_from_scan(
     root: &Path,
     scanned: &Scan,
 ) -> Result<CreateReport, PackError> {
-    let manifest = build_manifest(root, scanned, &opts.lds_version);
+    let manifest = build_manifest(root, scanned, &opts.lds_version, &opts.rules);
     let manifest_toml = manifest.to_toml()?;
 
     if opts.dry_run {
@@ -359,7 +361,11 @@ fn write_archive(
 }
 
 /// Assemble the manifest from a completed scan.
-fn build_manifest(root: &Path, scanned: &Scan, lds_version: &str) -> Manifest {
+///
+/// `command_line_rules` comes from the rules' invocation part and nothing
+/// else, so the rules applied and the origin recorded cannot diverge.
+fn build_manifest(root: &Path, scanned: &Scan, lds_version: &str, rules: &PackRules) -> Manifest {
+    let inv = rules.invocation();
     let project_name = root
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -386,6 +392,12 @@ fn build_manifest(root: &Path, scanned: &Scan, lds_version: &str) -> Manifest {
         symlinks: scanned.symlinks.clone(),
         worktrees: scanned.worktrees.clone(),
         worktree_of: scanned.worktree_of.clone(),
+        command_line_rules: RuleSet {
+            secret_globs: inv.secret_globs.clone(),
+            cache_dirs: inv.cache_dirs.clone(),
+            keep: inv.keep.clone(),
+            no_link_report: inv.no_link_report.clone(),
+        },
     }
 }
 
@@ -1543,6 +1555,57 @@ mod tests {
         touch(&root.join("workspace/journal.md"), "# journal\n");
         touch(&root.join(".env"), "SECRET=1\n");
         touch(&root.join("target/debug/app"), "binary");
+    }
+
+    /// `command_line_rules` records the invocation layer only; config rules
+    /// apply but are not recorded, and a plain run writes no such key.
+    #[test]
+    fn test_create_records_only_invocation_rules() {
+        use crate::rules::RuleOverrides;
+        let dir = TempDir::new().expect("tempdir");
+        let root = dir.path().join("proj");
+        fs::create_dir_all(&root).expect("mkdir");
+        sample_project(&root);
+        touch(&root.join("keys.vault"), "v");
+        touch(&root.join("a.cfg"), "c");
+
+        let plain = create(&CreateOptions {
+            dry_run: true,
+            ..CreateOptions::new(&root, dir.path().join("p.pack"), "0.0.0")
+        })
+        .expect("plain");
+        assert!(plain.manifest.command_line_rules.is_empty());
+        assert!(
+            !plain
+                .manifest
+                .to_toml()
+                .expect("toml")
+                .contains("command_line_rules")
+        );
+
+        let global = RuleOverrides {
+            secret_globs: vec!["*.cfg".to_string()],
+            ..Default::default()
+        };
+        let cli = RuleOverrides {
+            secret_globs: vec!["*.vault".to_string()],
+            ..Default::default()
+        };
+        let mut opts = CreateOptions::new(&root, dir.path().join("l.pack"), "0.0.0");
+        opts.rules = PackRules::layered(&global, &cli).expect("rules");
+        let report = create(&opts).expect("layered");
+        let rec = &report.manifest.command_line_rules;
+        assert_eq!(rec.secret_globs, ["*.vault"]);
+        assert!(rec.cache_dirs.is_empty() && rec.keep.is_empty());
+        let skipped: Vec<_> = report
+            .manifest
+            .skipped_secret
+            .iter()
+            .map(|s| s.path.as_str())
+            .collect();
+        assert!(skipped.contains(&"keys.vault") && skipped.contains(&"a.cfg"));
+        let back = inspect::inspect(&opts.out).expect("inspect");
+        assert_eq!(back.command_line_rules.secret_globs, ["*.vault"]);
     }
 
     /// A created pack exists, is non-empty, and its manifest is readable

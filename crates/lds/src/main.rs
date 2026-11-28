@@ -2444,7 +2444,9 @@ carries the sample without carrying every private key. `no_link_report` there na
 links are expected by design \
 (a shared dotfile tree), packing them without reporting them. Nothing is suppressed unless \
 configured, and every rule that suppressed something is echoed back in `no_link_report_applied`, so \
-an empty `symlinks` list is never ambiguous. `kept_over_secret` names any file a `keep` glob carried \
+an empty `symlinks` list is never ambiguous. The CLI's `lds pack create` also takes repeatable \
+`--secret-glob`, `--cache-dir`, `--keep` and `--no-link-report` for one run only, combined with \
+`[pack]` by the same rule; they are recorded in `command_line_rules`. `kept_over_secret` names any file a `keep` glob carried \
 past the secret rules. Sockets, fifos and devices are never opened and are skipped, each listed in \
 `skipped_special` with its kind; a file that vanished, or changed into a link, directory, fifo or \
 socket (or sits behind a directory that was replaced) while the pack was running is listed in \
@@ -3300,6 +3302,7 @@ if it is what you expect.
 | `conflicting_worktrees` | restore | the counterpart's place is occupied by something that is not this worktree's other half; nothing was written there |
 | `missing_worktree_parent` | restore | this pack is a worktree and its repository is not beside it, so the restored tree has no repository at all |
 | `no_link_report_applied` | inspect / create | `no_link_report` rules that actually kept links out of `symlinks`; absent means nothing was filtered |
+| `command_line_rules` | inspect / create | rules given on the command line for that one run (`secret_globs`, `cache_dirs`, `keep`, `no_link_report`); all empty means only config and built-ins applied |
 | `kept_over_secret` | inspect / create | files a `keep` glob carried past a secret rule — the only way a secret-matching file is inside the archive |
 | `skipped_special[]` | inspect / create | sockets, fifos and devices that were not packed, each with its `kind`; nothing to carry, listed so the path is accounted for |
 | `dropped_during_pack[]` | create | paths that vanished or changed into something else between the scan and the read, each with a `cause` saying which; not in the payload |

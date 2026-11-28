@@ -125,7 +125,8 @@ pub const DEFAULT_KEEP: &[&str] = &[
     ".env.defaults",
 ];
 
-/// Operator-supplied additions read from `[pack]` in `config.toml`.
+/// Operator-supplied additions, read from `[pack]` in `config.toml` or given
+/// for one run on the command line (see [`PackRules::layered`]).
 #[derive(Debug, Clone, Default)]
 pub struct RuleOverrides {
     /// Extra secret globs, added to [`DEFAULT_SECRET_GLOBS`].
@@ -155,6 +156,22 @@ impl RuleOverrides {
             && self.cache_dirs.is_empty()
             && self.keep.is_empty()
             && self.no_link_report.is_empty()
+    }
+
+    /// Two layers as one: every list is `global` followed by `invocation`.
+    ///
+    /// Concatenation is the whole rule. Additions add, and `keep` subtracts
+    /// from whatever the secret and cache lists hold, wherever it came from.
+    pub fn merge(global: &RuleOverrides, invocation: &RuleOverrides) -> RuleOverrides {
+        fn cat(a: &[String], b: &[String]) -> Vec<String> {
+            a.iter().chain(b).cloned().collect()
+        }
+        RuleOverrides {
+            secret_globs: cat(&global.secret_globs, &invocation.secret_globs),
+            cache_dirs: cat(&global.cache_dirs, &invocation.cache_dirs),
+            keep: cat(&global.keep, &invocation.keep),
+            no_link_report: cat(&global.no_link_report, &invocation.no_link_report),
+        }
     }
 }
 
@@ -260,6 +277,9 @@ pub struct PackRules {
     pub custom_keep_count: usize,
     /// How many cache directory names came from the operator, for reporting.
     pub custom_cache_count: usize,
+    /// The part that came from this one invocation (the command line), kept
+    /// apart so the manifest can record where a rule came from.
+    invocation: RuleOverrides,
 }
 
 impl Default for PackRules {
@@ -287,6 +307,22 @@ impl PackRules {
     /// naming the offending pattern. A typo in config must fail loudly rather
     /// than silently classifying nothing.
     pub fn new(overrides: &RuleOverrides) -> Result<Self, PackError> {
+        Self::layered(overrides, &RuleOverrides::default())
+    }
+
+    /// Compile the built-ins, the operator's standing additions (`global`,
+    /// from config) and the additions for this one run (`invocation`).
+    ///
+    /// The two layers are merged with [`RuleOverrides::merge`] and compiled
+    /// exactly as [`Self::new`] does; the invocation part is remembered and
+    /// readable through [`Self::invocation`].
+    ///
+    /// # Errors
+    ///
+    /// [`PackError::BadPattern`] naming the offending glob, whichever layer it
+    /// came from.
+    pub fn layered(global: &RuleOverrides, invocation: &RuleOverrides) -> Result<Self, PackError> {
+        let overrides = &RuleOverrides::merge(global, invocation);
         let mut secret = compile_builtin(DEFAULT_SECRET_GLOBS);
         for raw in &overrides.secret_globs {
             secret.push(Rule::compile(raw)?);
@@ -316,7 +352,13 @@ impl PackRules {
             custom_secret_count: overrides.secret_globs.len(),
             custom_keep_count: overrides.keep.len(),
             custom_cache_count: overrides.cache_dirs.len(),
+            invocation: invocation.clone(),
         })
+    }
+
+    /// The rules that came from this one invocation only, not from config.
+    pub fn invocation(&self) -> &RuleOverrides {
+        &self.invocation
     }
 
     /// The `no_link_report` glob that covers this path, if the operator
@@ -684,6 +726,72 @@ mod tests {
             ),
             "a real key elsewhere stays excluded"
         );
+    }
+
+    fn ov(secret: &[&str], cache: &[&str], keep: &[&str]) -> RuleOverrides {
+        let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect();
+        RuleOverrides {
+            secret_globs: v(secret),
+            cache_dirs: v(cache),
+            keep: v(keep),
+            no_link_report: Vec::new(),
+        }
+    }
+
+    /// `merge` concatenates every list, global first.
+    #[test]
+    fn test_merge_concatenates_global_first() {
+        let mut g = ov(&["a"], &["b"], &["c"]);
+        g.no_link_report = vec!["g/**".to_string()];
+        let mut i = ov(&["d"], &["e"], &["f"]);
+        i.no_link_report = vec!["i/**".to_string()];
+        let m = RuleOverrides::merge(&g, &i);
+        assert_eq!(m.secret_globs, ["a", "d"]);
+        assert_eq!(m.cache_dirs, ["b", "e"]);
+        assert_eq!(m.keep, ["c", "f"]);
+        assert_eq!(m.no_link_report, ["g/**", "i/**"]);
+    }
+
+    /// Config `keep` and a command-line secret glob both apply, and
+    /// `invocation()` holds only the command-line part.
+    #[test]
+    fn test_layered_combines_config_and_command_line() {
+        let global = ov(&[], &[], &[".npmrc"]);
+        let cli = ov(&["*.vault"], &[], &[]);
+        let r = PackRules::layered(&global, &cli).expect("compile");
+        assert!(is_secret(&r, "x.vault"));
+        assert!(matches!(
+            r.classify(".npmrc", ".npmrc"),
+            FileVerdict::KeptOverSecret { .. }
+        ));
+        assert_eq!(r.invocation().secret_globs, ["*.vault"]);
+        assert!(r.invocation().keep.is_empty());
+        assert!(PackRules::default().invocation().is_empty());
+    }
+
+    /// A command-line `keep` rescues a built-in secret, recorded as such.
+    #[test]
+    fn test_layered_cli_keep_rescues_builtin_secret() {
+        let r = PackRules::layered(&RuleOverrides::default(), &ov(&[], &[], &["server.pem"]))
+            .expect("compile");
+        assert_eq!(
+            r.classify("server.pem", "server.pem"),
+            FileVerdict::KeptOverSecret {
+                keep_pattern: "server.pem".to_string(),
+                secret_pattern: "*.pem".to_string()
+            }
+        );
+    }
+
+    /// A malformed command-line glob names itself, like one from config.
+    #[test]
+    fn test_layered_bad_cli_glob_is_bad_pattern() {
+        let err = PackRules::layered(&RuleOverrides::default(), &ov(&["bad["], &[], &[]))
+            .expect_err("must fail");
+        match err {
+            PackError::BadPattern { pattern, .. } => assert_eq!(pattern, "bad["),
+            other => panic!("expected BadPattern, got {other:?}"),
+        }
     }
 
     /// A path-scoped cache rule drops one `dist`, not every directory that
