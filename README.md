@@ -136,6 +136,11 @@ digests existed has nothing to check against; `verify` reports it as
 `--exit-code`), and such an
 archive still inspects and restores as before.
 
+A file that changes while it is being read (grows, shrinks, is written in place)
+is packed as read and listed in `changed_during_pack` — and as an attention item —
+without failing the run; a consistent snapshot of something like a live database
+is still yours to make beforehand.
+
 `create --dry-run` reports what would travel; `restore --dry-run` reports what
 would happen at the destination — which files get replaced, which survive, which
 symlinks land dangling, which worktree pointers get rewritten.

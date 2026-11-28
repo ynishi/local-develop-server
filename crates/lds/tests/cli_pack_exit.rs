@@ -388,6 +388,11 @@ fn zstd_stored(data: &[u8]) -> Vec<u8> {
 /// An archive with a clean manifest, one file and a `pack.trailer.toml` that is
 /// not a trailer. Nothing else about it needs attention.
 fn archive_with_garbled_trailer(path: &Path) {
+    archive_with_trailer(path, b"this is { not a trailer");
+}
+
+/// An archive with a clean manifest, one file and `trailer` as its trailer.
+fn archive_with_trailer(path: &Path, trailer: &[u8]) {
     let manifest = "\
 format_version = 2
 created_at = \"2026-08-10T00:00:00Z\"
@@ -403,9 +408,109 @@ total_bytes = 1
     let mut tar = Vec::new();
     tar.extend(tar_entry("pack.toml", manifest.as_bytes()));
     tar.extend(tar_entry("payload/a.txt", b"a"));
-    tar.extend(tar_entry("pack.trailer.toml", b"this is { not a trailer"));
+    tar.extend(tar_entry("pack.trailer.toml", trailer));
     tar.extend([0u8; 1024]);
     fs::write(path, zstd_stored(&tar)).expect("write archive");
+}
+
+/// A trailer that says what was written and, after it, `changed` records.
+fn trailer_with_changes(changed: &str) -> Vec<u8> {
+    format!(
+        "manifest_sha256 = \"00\"\n\n[written]\nfile_count = 1\nsymlink_count = 0\ntotal_bytes = 1\n\n{changed}"
+    )
+    .into_bytes()
+}
+
+const GREW: &str = "[[changed_during_pack]]\npath = \"a.txt\"\nchanges = [{ change = \"grew\", truncated_bytes = 1 }]\n\n";
+const SAVED: &str = "[[changed_during_pack]]\npath = \"saved.txt\"\nchanges = [{ change = \"replaced_since_scan\" }]\n";
+
+/// A file that changed while it was packed is something to look at in every
+/// reader that reads the trailer — inspect (only when asked to read it, as with
+/// `--exit-code`), restore — and a plain head-only inspect does not pretend to
+/// know. A file whose only change is that it was saved over after the scan is
+/// in the JSON list but is not an item, in the text, or in the exit code.
+#[test]
+fn test_changed_during_pack_is_reported_and_replaced_since_scan_is_not_attention() {
+    let sb = Sandbox::new();
+    let changed = sb.path("changed.pack");
+    archive_with_trailer(&changed, &trailer_with_changes(&format!("{GREW}{SAVED}")));
+
+    // The head alone says nothing about the trailer.
+    let plain = sb.lds(&["pack", "inspect", s(&changed)]);
+    assert_eq!(code(&plain), 0, "{}", stderr(&plain));
+    assert!(
+        !stdout(&plain).contains("changed while"),
+        "{}",
+        stdout(&plain)
+    );
+
+    let flagged = sb.lds(&["pack", "inspect", s(&changed), "--exit-code"]);
+    assert_eq!(code(&flagged), 3, "{}", stderr(&flagged));
+    let text = stdout(&flagged);
+    assert!(
+        text.contains(
+            "\nchanged while being packed (packed as read):\n  a.txt  (grew while being read"
+        ),
+        "{text}"
+    );
+    assert!(
+        !text.contains("saved.txt"),
+        "not an item, so not in the text: {text}"
+    );
+
+    let json = sb.lds(&["pack", "inspect", s(&changed), "--json", "--exit-code"]);
+    assert_eq!(code(&json), 3);
+    let doc: serde_json::Value = serde_json::from_slice(&json.stdout).expect("one document");
+    assert_eq!(doc["needs_attention"], true);
+    assert_eq!(
+        doc["changed_during_pack"].as_array().expect("list").len(),
+        2
+    );
+    assert_eq!(doc["changed_during_pack"][0]["path"], "a.txt");
+    assert_eq!(
+        doc["changed_during_pack"][0]["changes"][0],
+        serde_json::json!({"change": "grew", "truncated_bytes": 1})
+    );
+    assert_eq!(doc["attention"].as_array().expect("list").len(), 1);
+    assert_eq!(doc["attention"][0]["kind"], "changed_during_pack");
+    assert_eq!(doc["attention"][0]["path"], "a.txt");
+
+    let restored = sb.lds(&[
+        "pack",
+        "restore",
+        s(&changed),
+        "--into",
+        s(&sb.path("restored")),
+        "--exit-code",
+    ]);
+    assert_eq!(code(&restored), 3, "{}", stderr(&restored));
+    assert!(
+        stdout(&restored).contains(
+            "  1 file(s) changed while the pack was being made (packed as read):\n    a.txt  (grew while being read"
+        ),
+        "{}",
+        stdout(&restored)
+    );
+
+    // Only a rename-save: recorded, nothing to look at.
+    let saved = sb.path("saved.pack");
+    archive_with_trailer(&saved, &trailer_with_changes(SAVED));
+    let quiet = sb.lds(&["pack", "inspect", s(&saved), "--json", "--exit-code"]);
+    assert_eq!(code(&quiet), 0, "{}", stderr(&quiet));
+    let doc: serde_json::Value = serde_json::from_slice(&quiet.stdout).expect("one document");
+    assert_eq!(doc["needs_attention"], false);
+    assert_eq!(doc["attention"], serde_json::json!([]));
+    assert_eq!(
+        doc["changed_during_pack"],
+        serde_json::json!([{"path": "saved.txt", "changes": [{"change": "replaced_since_scan"}]}])
+    );
+    let text = sb.lds(&["pack", "inspect", s(&saved), "--exit-code"]);
+    assert_eq!(code(&text), 0);
+    assert!(
+        !stdout(&text).contains("changed while"),
+        "{}",
+        stdout(&text)
+    );
 }
 
 /// A trailer that is there and broken is not a clean archive: plain `inspect`

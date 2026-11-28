@@ -9,10 +9,11 @@
 
 use lds_core::config::Config;
 use lds_pack::{
-    Attention, CacheRecord, CreateReport, DigestAlgorithm, DropCause, DroppedRecord,
-    HardLinkRecord, InspectReport, IntegrityProblem, KeptOverSecret, RestoreReport, RuleOverrides,
-    SkipRecord, SpecialKind, SpecialRecord, Stats, SymlinkRecord, TrailerState, UnverifiableReason,
-    VerifyOutcome, VerifyReport, WorktreeConflict, WorktreeOrigin, WorktreeRecord,
+    Attention, CacheRecord, ChangeKind, ChangedRecord, CreateReport, DigestAlgorithm, DropCause,
+    DroppedRecord, HardLinkRecord, InspectReport, IntegrityProblem, KeptOverSecret, RestoreReport,
+    RuleOverrides, SkipRecord, SpecialKind, SpecialRecord, Stats, SymlinkRecord, TrailerState,
+    UnverifiableReason, VerifyOutcome, VerifyReport, WorktreeConflict, WorktreeOrigin,
+    WorktreeRecord,
 };
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -285,6 +286,88 @@ impl From<&DropCause> for DropCauseOutput {
     }
 }
 
+/// One way a file changed while it was being packed, tagged by `change`.
+#[derive(Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(tag = "change", rename_all = "snake_case")]
+pub enum ChangeOutput {
+    /// The file opened is not the one the scan listed: another file was put at
+    /// the path after the scan, and the new one was packed.
+    ReplacedSinceScan,
+    /// The file ended before the size it had when it was opened; the rest of the
+    /// entry is zeroes.
+    Shrank {
+        /// Bytes of zero padding in the archive.
+        padded_bytes: u64,
+    },
+    /// The file had more than the size it had when it was opened; what was added
+    /// is not in the archive.
+    Grew {
+        /// Bytes left out; a lower bound (any growth reads as 1).
+        truncated_bytes: u64,
+    },
+    /// The file's modification time moved while it was read,
+    /// without it ending short or running long.
+    Modified,
+    /// When the read was done the path named a different file than the one that
+    /// was read; the content is the opened file's.
+    Replaced,
+    /// A second look at the file after it was read could not be made, so
+    /// nothing is known about what it would have shown.
+    NotRechecked {
+        /// What could not be looked at, and why.
+        detail: String,
+    },
+    /// A change this lds has no name for.
+    Other,
+}
+
+impl From<&ChangeKind> for ChangeOutput {
+    fn from(change: &ChangeKind) -> Self {
+        match change {
+            ChangeKind::ReplacedSinceScan => Self::ReplacedSinceScan,
+            ChangeKind::Shrank { padded_bytes } => Self::Shrank {
+                padded_bytes: *padded_bytes,
+            },
+            ChangeKind::Grew { truncated_bytes } => Self::Grew {
+                truncated_bytes: *truncated_bytes,
+            },
+            ChangeKind::Modified => Self::Modified,
+            ChangeKind::Replaced => Self::Replaced,
+            ChangeKind::NotRechecked { detail } => Self::NotRechecked {
+                detail: detail.clone(),
+            },
+            // A change added after this was written has no name here yet.
+            _ => Self::Other,
+        }
+    }
+}
+
+/// The changes of one file, in the order the pack crate lists them.
+fn change_outputs(changes: &[ChangeKind]) -> Vec<ChangeOutput> {
+    changes.iter().map(ChangeOutput::from).collect()
+}
+
+/// A file that is in the payload but changed while it was being packed.
+///
+/// What was read of it may not be a consistent view of the file; the run was not
+/// stopped and the archive verifies.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ChangedOutput {
+    /// Path relative to the project root.
+    pub path: String,
+    /// Every change found, tagged by `change`.
+    pub changes: Vec<ChangeOutput>,
+}
+
+impl From<&ChangedRecord> for ChangedOutput {
+    fn from(c: &ChangedRecord) -> Self {
+        Self {
+            path: c.path.clone(),
+            changes: change_outputs(&c.changes),
+        }
+    }
+}
+
 /// A path the scan meant to pack that did not make it into the payload.
 ///
 /// The cause is flattened into the record, as the archive's trailer has it:
@@ -391,6 +474,15 @@ pub enum AttentionOutput {
         /// Where the repository was when the pack was made.
         parent_root: String,
     },
+    /// A file is in the payload but changed while it was being packed. Not
+    /// raised for a file whose only change is `replaced_since_scan` (an editor's
+    /// save): that is listed in `changed_during_pack` but needs nothing.
+    ChangedDuringPack {
+        /// Path relative to the project root.
+        path: String,
+        /// Every change found, each tagged by its own `change`.
+        changes: Vec<ChangeOutput>,
+    },
     /// A path the scan meant to pack is not in the payload.
     ///
     /// The cause is the same typed value `dropped_during_pack` uses, nested
@@ -487,6 +579,10 @@ impl From<&Attention> for AttentionOutput {
             Attention::IsWorktree { parent_root } => Self::IsWorktree {
                 parent_root: parent_root.clone(),
             },
+            Attention::ChangedDuringPack { path, changes } => Self::ChangedDuringPack {
+                path: path.clone(),
+                changes: change_outputs(changes),
+            },
             Attention::DroppedDuringPack { path, cause } => Self::DroppedDuringPack {
                 path: path.clone(),
                 cause: cause.into(),
@@ -561,6 +657,10 @@ pub struct CreateOutput {
     pub skipped_special: Vec<SpecialOutput>,
     /// Paths that changed or vanished between the scan and the read.
     pub dropped_during_pack: Vec<DropOutput>,
+    /// Files in the payload that changed while they were being packed, each with
+    /// every change found. They are packed as read: the archive verifies, but
+    /// what was read may not be one consistent moment of the file.
+    pub changed_during_pack: Vec<ChangedOutput>,
     /// Symlinks recorded verbatim.
     pub symlinks: Vec<SymlinkOutput>,
     /// Registered git worktrees.
@@ -590,6 +690,7 @@ impl From<&CreateReport> for CreateOutput {
             skipped_noise: m.skipped_noise.iter().map(Into::into).collect(),
             skipped_special: m.skipped_special.iter().map(Into::into).collect(),
             dropped_during_pack: report.dropped_during_pack.iter().map(Into::into).collect(),
+            changed_during_pack: report.changed_during_pack.iter().map(Into::into).collect(),
             symlinks: m.symlinks.iter().map(Into::into).collect(),
             worktrees: m.worktrees.iter().map(Into::into).collect(),
             worktree_of: m.worktree_of.as_ref().map(Into::into),
@@ -757,6 +858,10 @@ pub struct InspectOutput {
     pub skipped_noise: Vec<SkipOutput>,
     /// Sockets, fifos and devices that were not packed.
     pub skipped_special: Vec<SpecialOutput>,
+    /// Files that changed while they were being packed, from the trailer: empty
+    /// unless the trailer was read (`trailer` is `read`), so an empty list there
+    /// does not mean nothing changed.
+    pub changed_during_pack: Vec<ChangedOutput>,
     /// Symlinks recorded verbatim.
     pub symlinks: Vec<SymlinkOutput>,
     /// Registered git worktrees.
@@ -804,6 +909,12 @@ impl InspectOutput {
             skipped_cache: m.skipped_cache.iter().map(Into::into).collect(),
             skipped_noise: m.skipped_noise.iter().map(Into::into).collect(),
             skipped_special: m.skipped_special.iter().map(Into::into).collect(),
+            changed_during_pack: match &report.record.trailer {
+                TrailerState::Read(summary) => {
+                    summary.changed_during_pack.iter().map(Into::into).collect()
+                }
+                _ => Vec::new(),
+            },
             symlinks: m.symlinks.iter().map(Into::into).collect(),
             worktrees: m.worktrees.iter().map(Into::into).collect(),
             worktree_of: m.worktree_of.as_ref().map(Into::into),
@@ -1370,6 +1481,7 @@ mod tests {
             "skipped_noise",
             "skipped_special",
             "dropped_during_pack",
+            "changed_during_pack",
             "symlinks",
             "worktrees",
             "worktree_of",
@@ -1479,6 +1591,7 @@ mod tests {
             // additions
             "digest",
             "written",
+            "changed_during_pack",
             "trailer",
             "attention_complete",
             "needs_attention",
@@ -1741,6 +1854,171 @@ mod tests {
         assert_eq!(vanished["kind"], "dropped_during_pack");
     }
 
+    /// A report of a clean one-file project, made to say that it recorded
+    /// `changed`: the record, the list and the attention are rebuilt the way a
+    /// real run builds them (the run's own write cannot be made to race from
+    /// here).
+    fn create_report_that_recorded(changed: Vec<ChangedRecord>) -> CreateReport {
+        let dir = TempDir::new().expect("tempdir");
+        let root = dir.path().join("proj");
+        fs::create_dir_all(&root).expect("mkdir");
+        fs::write(root.join("a.txt"), "a").expect("write");
+        let mut report = lds_pack::create(&lds_pack::CreateOptions::new(
+            &root,
+            dir.path().join("proj.pack"),
+            "0.25.0",
+        ))
+        .expect("create");
+        assert!(report.attention.is_empty(), "the starting point is clean");
+
+        report.changed_during_pack = changed.clone();
+        match &mut report.record.trailer {
+            TrailerState::Read(summary) => summary.changed_during_pack = changed,
+            other => panic!("expected the trailer to be read, got {other:?}"),
+        }
+        report.attention = lds_pack::of_record(&report.record, lds_pack::Operation::Create);
+        report
+    }
+
+    fn grew_record() -> ChangedRecord {
+        ChangedRecord {
+            path: "log.txt".to_string(),
+            changes: vec![ChangeKind::Grew { truncated_bytes: 1 }],
+        }
+    }
+
+    /// Every change spells out its own fields under a `change` tag, and the
+    /// attention item nests the list under `changes` beside its own `kind`.
+    #[test]
+    fn test_change_output_shapes() {
+        let record = ChangedRecord {
+            path: "db".to_string(),
+            changes: vec![
+                ChangeKind::ReplacedSinceScan,
+                ChangeKind::Shrank { padded_bytes: 5 },
+                ChangeKind::Grew { truncated_bytes: 1 },
+                ChangeKind::Modified,
+                ChangeKind::Replaced,
+                ChangeKind::NotRechecked {
+                    detail: "the path: denied".to_string(),
+                },
+            ],
+        };
+        let json = serde_json::to_value(ChangedOutput::from(&record)).expect("json");
+        assert_eq!(
+            json,
+            json!({
+                "path": "db",
+                "changes": [
+                    {"change": "replaced_since_scan"},
+                    {"change": "shrank", "padded_bytes": 5},
+                    {"change": "grew", "truncated_bytes": 1},
+                    {"change": "modified"},
+                    {"change": "replaced"},
+                    {"change": "not_rechecked", "detail": "the path: denied"},
+                ],
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(ChangeOutput::from(&ChangeKind::Other)).unwrap(),
+            json!({"change": "other"}),
+            "a change this lds has no name for is still a change"
+        );
+
+        let item = serde_json::to_value(AttentionOutput::from(&Attention::ChangedDuringPack {
+            path: "db".to_string(),
+            changes: record.changes.clone(),
+        }))
+        .expect("json");
+        assert_eq!(item["kind"], "changed_during_pack");
+        assert_eq!(item["path"], "db");
+        assert_eq!(item["changes"], json["changes"]);
+    }
+
+    /// A create report with a file that grew while it was packed lists it under
+    /// `changed_during_pack` and as an attention item, and needs attention.
+    #[test]
+    fn test_create_output_with_a_changed_file_needs_attention() {
+        let report = create_report_that_recorded(vec![grew_record()]);
+        let json = serde_json::to_value(CreateOutput::from(&report)).expect("json");
+
+        assert_eq!(
+            json["changed_during_pack"],
+            json!([{"path": "log.txt", "changes": [{"change": "grew", "truncated_bytes": 1}]}])
+        );
+        assert_eq!(json["needs_attention"], true);
+        assert_eq!(
+            json["attention"],
+            json!([{
+                "kind": "changed_during_pack",
+                "path": "log.txt",
+                "changes": [{"change": "grew", "truncated_bytes": 1}],
+            }])
+        );
+    }
+
+    /// A file whose only change is that it was replaced since the scan is
+    /// listed under `changed_during_pack` but does not make the run need
+    /// attention.
+    #[test]
+    fn test_create_output_with_only_replaced_since_scan_is_not_attention() {
+        let report = create_report_that_recorded(vec![ChangedRecord {
+            path: "saved.txt".to_string(),
+            changes: vec![ChangeKind::ReplacedSinceScan],
+        }]);
+        let json = serde_json::to_value(CreateOutput::from(&report)).expect("json");
+
+        assert_eq!(
+            json["changed_during_pack"],
+            json!([{"path": "saved.txt", "changes": [{"change": "replaced_since_scan"}]}])
+        );
+        assert_eq!(json["needs_attention"], false);
+        assert_eq!(json["attention"], json!([]));
+    }
+
+    /// A run that changed nothing has an empty list, not a missing key.
+    #[test]
+    fn test_create_output_without_changes_has_an_empty_list() {
+        let report = create_report_that_recorded(Vec::new());
+        let json = serde_json::to_value(CreateOutput::from(&report)).expect("json");
+        assert_eq!(json["changed_during_pack"], json!([]));
+        assert_eq!(json["needs_attention"], false);
+    }
+
+    /// Inspect lists the changes only from a trailer it read, and the item is on
+    /// its attention list; a head-only inspect says nothing about them.
+    #[test]
+    fn test_inspect_output_lists_changes_only_from_a_read_trailer() {
+        use lds_pack::{TrailerState, inspect_report};
+        let dir = TempDir::new().expect("tempdir");
+        let archive = small_archive(dir.path());
+        let mut whole = inspect_report(&archive, true).expect("whole");
+        match &mut whole.record.trailer {
+            TrailerState::Read(summary) => summary.changed_during_pack = vec![grew_record()],
+            other => panic!("expected the trailer to be read, got {other:?}"),
+        }
+        whole.attention = lds_pack::of_record(&whole.record, lds_pack::Operation::Inspect);
+
+        let json = serde_json::to_value(InspectOutput::from_report(&whole, false)).expect("json");
+        assert_eq!(
+            json["changed_during_pack"],
+            json!([{"path": "log.txt", "changes": [{"change": "grew", "truncated_bytes": 1}]}])
+        );
+        assert!(
+            json["attention"]
+                .as_array()
+                .expect("attention")
+                .iter()
+                .any(|a| a["kind"] == "changed_during_pack" && a["path"] == "log.txt"),
+            "{json}"
+        );
+
+        let head = inspect_report(&archive, false).expect("head");
+        assert!(matches!(head.record.trailer, TrailerState::NotRead));
+        let json = serde_json::to_value(InspectOutput::from_report(&head, false)).expect("json");
+        assert_eq!(json["changed_during_pack"], json!([]));
+    }
+
     /// A failed verification needs someone to look even though it lists nothing:
     /// `needs_attention` comes from the outcome, as `exit 1` does, and cannot say
     /// false beside `status: failed`.
@@ -1834,6 +2112,12 @@ mod tests {
             for field in ["needs_attention", "attention"] {
                 assert!(props.contains_key(field), "{name} lacks `{field}`");
             }
+        }
+        for (name, schema) in [("CreateOutput", &create), ("InspectOutput", &inspect)] {
+            assert!(
+                schema["properties"].get("changed_during_pack").is_some(),
+                "{name} lacks `changed_during_pack`"
+            );
         }
         for field in ["trailer", "attention_complete", "digest", "files"] {
             assert!(

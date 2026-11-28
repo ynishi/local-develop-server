@@ -383,6 +383,7 @@ fn cmd_pack_create(
 
     print_manifest_notes(m);
 
+    print_changed_during_pack(&report.attention);
     if !report.dropped_during_pack.is_empty() {
         println!("\nnot packed — changed before it could be read:");
         for d in &report.dropped_during_pack {
@@ -510,6 +511,7 @@ fn cmd_pack_inspect(archive: &str, files: bool, format: Format, exit_flag: bool)
     println!("  integrity   not checked — run `lds pack verify`");
 
     print_manifest_notes(m);
+    print_changed_during_pack(&report.attention);
     print_dropped_during_pack(&report.attention);
 
     if files {
@@ -570,12 +572,40 @@ fn cmd_pack_verify(archive: &str, format: Format, exit_flag: bool) -> Result<u8>
         }
     }
 
+    print_changed_during_pack(&report.attention);
     print_dropped_during_pack(&report.attention);
 
     if report.is_failure() {
         anyhow::bail!("{} failed verification", archive.display());
     }
     Ok(exit_code(report.outcome(), exit_flag))
+}
+
+/// Print the files an archive's trailer says changed while they were packed.
+///
+/// They are in the archive, as read; the list says what to distrust. It is the
+/// attention list's items, so a file whose only change is that an editor saved
+/// over it after the scan is not named here (the JSON still lists it). Prints
+/// nothing for an archive without any.
+fn print_changed_during_pack(attention: &[Attention]) {
+    let changed = changed_during_pack(attention);
+    if !changed.is_empty() {
+        println!("\nchanged while being packed (packed as read):");
+        for (path, changes) in changed {
+            println!("  {path}  ({})", lds_pack::describe_changes(changes));
+        }
+    }
+}
+
+/// The files a trailer says changed while they were packed, with how.
+fn changed_during_pack(attention: &[Attention]) -> Vec<(&String, &[lds_pack::ChangeKind])> {
+    attention
+        .iter()
+        .filter_map(|a| match a {
+            Attention::ChangedDuringPack { path, changes } => Some((path, changes.as_slice())),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Print the paths an archive's trailer says were lost while it was packed.
@@ -809,6 +839,17 @@ fn print_restore_attention(report: &RestoreReport) {
         println!("  secrets were not carried; move them yourself:");
         for s in &report.secrets_not_carried {
             println!("    {}", s.path);
+        }
+    }
+
+    let changed = changed_during_pack(&report.attention);
+    if !changed.is_empty() {
+        println!(
+            "  {} file(s) changed while the pack was being made (packed as read):",
+            changed.len()
+        );
+        for (path, changes) in changed {
+            println!("    {path}  ({})", lds_pack::describe_changes(changes));
         }
     }
 

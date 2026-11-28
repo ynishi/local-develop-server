@@ -2448,13 +2448,16 @@ an empty `symlinks` list is never ambiguous. `kept_over_secret` names any file a
 past the secret rules. Sockets, fifos and devices are never opened and are skipped, each listed in \
 `skipped_special` with its kind; a file that vanished, or changed into a link, directory, fifo or \
 socket (or sits behind a directory that was replaced) while the pack was running is listed in \
-`dropped_during_pack` with what was found, and is not counted in `stats`. Set `dry_run` to classify and report without writing \
+`dropped_during_pack` with what was found, and is not counted in `stats`. A file that was packed \
+but changed while it was being read — grew, shrank (zero-filled), was written in place — is listed \
+in `changed_during_pack` and does not fail the run. Set `dry_run` to classify and report without writing \
 anything. \
 Fields: see the output schema. Nothing is dropped without a \
 record: `skipped_noise` accounts even for `.DS_Store`, so a path present in the source tree and \
 absent from the payload can always be explained by one of these lists. `needs_attention` is the \
 single flag to branch on, true when `attention` — secrets not carried, links that leave the \
-project, worktrees packed separately, paths dropped while packing — is not empty."
+project, worktrees packed separately, files that changed while being read, paths dropped while \
+packing — is not empty."
     )]
     async fn pack_create(
         &self,
@@ -3198,6 +3201,38 @@ a link to somewhere else — is not packed, and is listed in `dropped_during_pac
 (on `pack_create`, and in the archive's trailer) with what was found. Nothing
 outside the root is read, and the run goes on.
 
+## Files that change while they are read
+
+A file that is in the payload can still change *while* it is being read. Each
+file is looked at twice, from the descriptor it was read through and at its
+path, and what differed is recorded in `changed_during_pack` (on `pack_create`
+and, once the trailer is read, `pack_inspect`; the archive's trailer carries
+it). Nothing is guessed from a clock; each of these is something the file system
+said twice:
+
+- `shrank` (`padded_bytes`) — the file ended before the size it had when it was
+  opened, and the rest of the entry is zeroes. `grew` (`truncated_bytes`) — it
+  had more, and what was added is left out (a lower bound: any growth reads as
+  `1`). Either way the entry is exactly the size the file had at the start.
+- `modified` — the file's modification time moved during the
+  read without it running short or long: it was written in place, so what was
+  read may mix old and new.
+- `replaced_since_scan` — the file opened is not the file the scan listed: it was
+  renamed over after the scan, as an editor's save does. What is packed is a
+  complete read of the new file, so this is recorded but is not an `attention`
+  item unless something else changed too. `replaced` — when the read was done
+  the path named a different file; the content is the one that was opened.
+- `not_rechecked` (`detail`) — the second look itself failed (at the open file
+  or at the path), so it is not known whether the file changed; the pack still
+  succeeds, and the item is raised rather than reading the failure as a clean
+  result.
+
+A change does not fail the run, and the archive still verifies: its digests are
+of what was read. `needs_attention` is true, with a `changed_during_pack` item
+in `attention`, so an unattended run sees it. Producing a consistent snapshot of
+something that is being written to — a live database, say — is the caller's job:
+`pack` reports that one was needed, it cannot make one.
+
 ## Restoring
 
 `force` means **overwrite, not wipe**: entries in the pack replace their
@@ -3268,6 +3303,7 @@ if it is what you expect.
 | `kept_over_secret` | inspect / create | files a `keep` glob carried past a secret rule — the only way a secret-matching file is inside the archive |
 | `skipped_special[]` | inspect / create | sockets, fifos and devices that were not packed, each with its `kind`; nothing to carry, listed so the path is accounted for |
 | `dropped_during_pack[]` | create | paths that vanished or changed into something else between the scan and the read, each with a `cause` saying which; not in the payload |
+| `changed_during_pack[]` | create / inspect | files in the payload that changed while they were read, each with a `changes` list (`shrank`, `grew`, `modified`, `replaced_since_scan`, `replaced`); packed as read, so what is in the archive may not be one consistent moment of the file. On inspect, empty unless the trailer was read |
 | `stats` / `written` | inspect | `stats` is the manifest's planned counts; `written` is what the trailer says went into the payload, null unless the trailer was read — they differ when paths were dropped while the pack ran |
 | `skipped_cache[]` | inspect / create / restore | dropped caches with `file_count` / `total_bytes`; figures that do not look like a build tree's mean the rule caught the wrong directory |
 | `skipped_cache[].secrets` | inspect / create / restore | credential-looking files that were inside a dropped cache — not packed, but worth knowing are on your disk |

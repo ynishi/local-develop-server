@@ -19,17 +19,22 @@ use std::io::Read;
 use serde::Deserialize;
 
 use crate::manifest::{Manifest, Stats};
-use crate::trailer::{DroppedRecord, MAX_TRAILER_SUMMARY_BYTES, Trailer};
+use crate::trailer::{ChangedRecord, DroppedRecord, MAX_TRAILER_SUMMARY_BYTES, Trailer};
 
 /// What the trailer says, in the form a reader of an archive needs.
 ///
 /// The stored trailer also lists every payload entry with its digest; that is
 /// the integrity check's input and stays private to this crate. This is the
 /// part of it that is information about the *pack run* rather than about the
-/// bytes, and it grows as the trailer does (what changed while the pack ran is
-/// a later addition).
+/// bytes: what was lost and what changed while the pack ran.
 #[derive(Debug, Clone, Deserialize)]
 pub struct TrailerSummary {
+    /// Files in the payload that changed while they were being packed, and how.
+    ///
+    /// Unlike [`Self::dropped_during_pack`] these paths *are* in the archive;
+    /// what was read of them may not be a consistent view of the file.
+    #[serde(default)]
+    pub changed_during_pack: Vec<ChangedRecord>,
     /// Paths the scan meant to pack that were not written, and why.
     ///
     /// These have no entry in the payload and no place in the manifest's lists,
@@ -44,6 +49,7 @@ pub struct TrailerSummary {
 impl From<&Trailer> for TrailerSummary {
     fn from(trailer: &Trailer) -> Self {
         Self {
+            changed_during_pack: trailer.changed_during_pack.clone(),
             dropped_during_pack: trailer.dropped_during_pack.clone(),
             written: trailer.written.clone(),
         }
@@ -137,7 +143,7 @@ fn read_trailer_state_capped<R: Read>(entry: R, cap: u64) -> TrailerState {
 mod tests {
     use super::*;
     use crate::manifest::SpecialKind;
-    use crate::trailer::{DropCause, TrailerEntry, sha256_hex};
+    use crate::trailer::{ChangeKind, DropCause, TrailerEntry, sha256_hex};
 
     fn trailer_text() -> String {
         Trailer {
@@ -156,6 +162,10 @@ mod tests {
                 symlink_count: 0,
                 total_bytes: 12,
             },
+            changed_during_pack: vec![ChangedRecord {
+                path: "src/main.rs".to_string(),
+                changes: vec![ChangeKind::Grew { truncated_bytes: 1 }],
+            }],
             dropped_during_pack: vec![
                 DroppedRecord {
                     path: "gone".to_string(),
@@ -182,6 +192,13 @@ mod tests {
         };
         assert_eq!(summary.dropped_during_pack.len(), 2);
         assert_eq!(summary.dropped_during_pack[0].path, "gone");
+        assert_eq!(
+            summary.changed_during_pack,
+            vec![ChangedRecord {
+                path: "src/main.rs".to_string(),
+                changes: vec![ChangeKind::Grew { truncated_bytes: 1 }],
+            }]
+        );
         assert_eq!(summary.written.file_count, 1);
         assert_eq!(summary.written.total_bytes, 12);
 
@@ -203,6 +220,7 @@ mod tests {
             panic!("expected the trailer to be read");
         };
         assert!(summary.dropped_during_pack.is_empty());
+        assert!(summary.changed_during_pack.is_empty());
     }
 
     /// What cannot be understood is unreadable — not absent, not clean.

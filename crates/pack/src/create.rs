@@ -18,8 +18,10 @@ use crate::error::PackError;
 use crate::manifest::{DigestAlgorithm, MANIFEST_NAME, Manifest, PACK_FORMAT_VERSION, Stats};
 use crate::record::{PackRecord, TrailerState, TrailerSummary};
 use crate::rules::PackRules;
-use crate::scan::{self, Entry, EntryClass, EntryKind, Scan};
-use crate::trailer::{self, DropCause, DroppedRecord, TRAILER_NAME, Trailer, TrailerEntry};
+use crate::scan::{self, Entry, EntryClass, EntryKind, FileId, Scan};
+use crate::trailer::{
+    self, ChangeKind, ChangedRecord, DropCause, DroppedRecord, TRAILER_NAME, Trailer, TrailerEntry,
+};
 
 /// Directory prefix under which payload entries are stored inside the archive.
 ///
@@ -87,6 +89,15 @@ pub struct CreateReport {
     /// this is only learned while the payload is being written. The archive's
     /// trailer carries the same list. Empty on a dry run, which reads nothing.
     pub dropped_during_pack: Vec<DroppedRecord>,
+    /// Files that are in the payload but were found to have changed while they
+    /// were being packed, each with every change found.
+    ///
+    /// The run was not stopped and the archive verifies; this says that what
+    /// was read of these may not be a consistent view of the file. A file whose
+    /// only change is [`ChangeKind::ReplacedSinceScan`] is listed here but is not
+    /// in [`Self::attention`]. The archive's trailer carries the same list.
+    /// Empty on a dry run, which reads nothing.
+    pub changed_during_pack: Vec<ChangedRecord>,
     /// What actually went into the payload, as recorded in the trailer.
     ///
     /// The manifest's own `stats` are the scan's plan; they count every path in
@@ -101,8 +112,9 @@ pub struct CreateReport {
     /// manifest says.
     pub record: PackRecord,
     /// What needs attention after this run: secrets that were not carried,
-    /// links that leave the project, worktrees packed separately, and paths
-    /// that changed before they could be read.
+    /// links that leave the project, worktrees packed separately, files that
+    /// changed while they were read, and paths that changed before they could
+    /// be read.
     ///
     /// Built by [`attention::of_record`] from [`Self::record`], so a run and a
     /// later `inspect` of its archive list the same items.
@@ -125,14 +137,16 @@ impl CreateReport {
         compressed_bytes: u64,
         dry_run: bool,
     ) -> Self {
-        let (dropped_during_pack, written) = match &trailer {
-            TrailerState::Read(summary) => {
-                (summary.dropped_during_pack.clone(), summary.written.clone())
-            }
+        let (changed_during_pack, dropped_during_pack, written) = match &trailer {
+            TrailerState::Read(summary) => (
+                summary.changed_during_pack.clone(),
+                summary.dropped_during_pack.clone(),
+                summary.written.clone(),
+            ),
             // A dry run reads nothing, so the plan is all there is. (`create`
             // never has an absent or broken trailer: it writes its own.)
             TrailerState::NotRead | TrailerState::Absent | TrailerState::Unreadable { .. } => {
-                (Vec::new(), manifest.stats.clone())
+                (Vec::new(), Vec::new(), manifest.stats.clone())
             }
         };
         let record = PackRecord {
@@ -146,6 +160,7 @@ impl CreateReport {
             compressed_bytes,
             dry_run,
             dropped_during_pack,
+            changed_during_pack,
             written,
             record,
             attention,
@@ -219,7 +234,7 @@ pub(crate) fn create_from_scan(
     // directory is atomic, so the output path holds either the old archive or
     // the complete new one, never something in between.
     let staging = staging_file(&out_dir, &opts.out)?;
-    let (written, dropped_during_pack) = match write_archive(
+    let summary = match write_archive(
         staging.as_file(),
         opts.compression_level,
         &manifest_toml,
@@ -247,10 +262,7 @@ pub(crate) fn create_from_scan(
 
     Ok(CreateReport::new(
         manifest,
-        TrailerState::Read(TrailerSummary {
-            dropped_during_pack,
-            written,
-        }),
+        TrailerState::Read(summary),
         opts.out.clone(),
         compressed_bytes,
         false,
@@ -295,15 +307,17 @@ fn discard(staging: tempfile::NamedTempFile) {
 /// Write the manifest, the payload and the integrity trailer into `file`, and
 /// flush it to disk.
 ///
-/// Returns what was written (see [`CreateReport::written`]) and the paths that
-/// were in the scan but not written (see [`CreateReport::dropped_during_pack`]).
+/// Returns what the trailer says about the run: what was written (see
+/// [`CreateReport::written`]), the files that changed while they were read (see
+/// [`CreateReport::changed_during_pack`]) and the paths that were in the scan but
+/// not written (see [`CreateReport::dropped_during_pack`]).
 fn write_archive(
     file: &File,
     compression_level: i32,
     manifest_toml: &str,
     scanned: &Scan,
     root: &RootDir,
-) -> Result<(Stats, Vec<DroppedRecord>), PackError> {
+) -> Result<TrailerSummary, PackError> {
     let mut encoder = zstd::stream::Encoder::new(file, compression_level)?;
     // The frame's own content checksum. It costs four bytes, any standard zstd
     // reader (including the one in v0.24.1) accepts it, and it lets the
@@ -326,6 +340,7 @@ fn write_archive(
         manifest_sha256: trailer::sha256_hex(manifest_toml.as_bytes()),
         entries: written.entries,
         written: written.stats.clone(),
+        changed_during_pack: written.changed.clone(),
         dropped_during_pack: written.dropped.clone(),
     };
     write_trailer_entry(&mut builder, &trailer.to_toml()?)?;
@@ -336,7 +351,11 @@ fn write_archive(
     // The rename that follows makes the archive visible; the bytes have to be
     // on disk first, or a crash right after could expose an empty file.
     file.sync_all()?;
-    Ok((written.stats, written.dropped))
+    Ok(TrailerSummary {
+        changed_during_pack: written.changed,
+        dropped_during_pack: written.dropped,
+        written: written.stats,
+    })
 }
 
 /// Assemble the manifest from a completed scan.
@@ -414,11 +433,34 @@ struct Written {
     entries: Vec<TrailerEntry>,
     /// Counts of what actually went into the archive.
     stats: Stats,
+    /// Files that were written and found to have changed while being read.
+    changed: Vec<ChangedRecord>,
     /// Entries the scan listed that were not written, with what was found.
     dropped: Vec<DroppedRecord>,
 }
 
 impl Written {
+    /// Record what changed about a file that has just been written, if
+    /// anything.
+    ///
+    /// The path *is* in the archive, so unlike [`Self::drop_entry`] this does
+    /// not touch [`Self::entries`]; it only says that what was read may not be
+    /// a consistent view of the file.
+    fn change_entry(&mut self, entry: &Entry, changes: Vec<ChangeKind>) {
+        if changes.is_empty() {
+            return;
+        }
+        tracing::debug!(
+            "changed while being packed, {}: {}",
+            trailer::describe_changes(&changes),
+            entry.rel
+        );
+        self.changed.push(ChangedRecord {
+            path: entry.rel.clone(),
+            changes,
+        });
+    }
+
     /// Record that `entry` is not going into the archive, and why.
     ///
     /// The path is absent from [`Self::entries`] on purpose — the trailer
@@ -484,6 +526,8 @@ fn write_entry<W: Write>(
                     return Ok(());
                 }
             };
+            #[cfg(test)]
+            hooks::after_open(entry);
             // `append_file` would take the size from here and then copy until
             // the file ended, so a file that shrank or grew in between made the
             // header and the body disagree and corrupted every entry after it.
@@ -492,23 +536,37 @@ fn write_entry<W: Write>(
             let mut header = tar::Header::new_gnu();
             // `Complete` is the mode `append_file` uses.
             header.set_metadata(&meta);
-            let mut reader = ExactReader::new(file, meta.len());
+            let before = Snapshot::of(&meta);
+            let mut reader = ExactReader::new(&file, meta.len());
             builder.append_data(&mut header, &archive_path, &mut reader)?;
 
-            if reader.padded_bytes() > 0 {
-                tracing::warn!(
-                    "file shrank while it was being packed, {} byte(s) zero-filled: {}",
+            // Look again, at the descriptor that was read and at the path. The
+            // content is already in the archive and stays there whatever this
+            // finds: the point is to say whether it can be trusted as one
+            // moment of the file.
+            // A second look that fails must not cost the pack: the content is
+            // already written. It is not read as "nothing changed" either: the
+            // failure is kept as a value and `change_between` turns it into a
+            // `NotRechecked` change, so the record says the check was not made.
+            let after_fd = match file.metadata() {
+                Ok(meta) => Ok(Snapshot::of(&meta)),
+                Err(e) => {
+                    tracing::warn!("could not look at {} after reading it: {e}", entry.rel);
+                    Err(e.to_string())
+                }
+            };
+            let after_path = observe_path(root, entry);
+            written.change_entry(
+                entry,
+                change_between(
+                    entry.id,
+                    &before,
+                    &after_fd,
+                    &after_path,
                     reader.padded_bytes(),
-                    entry.rel
-                );
-            }
-            if reader.truncated_bytes() > 0 {
-                tracing::warn!(
-                    "file grew while it was being packed, content past {} byte(s) left out: {}",
-                    meta.len(),
-                    entry.rel
-                );
-            }
+                    reader.truncated_bytes(),
+                ),
+            );
             written.stats.file_count += 1;
             written.stats.total_bytes += meta.len();
             written.entries.push(TrailerEntry::File {
@@ -539,6 +597,261 @@ fn write_entry<W: Write>(
     }
 
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Noticing that a file changed while it was read
+//
+// A file is read once, from one descriptor, over a span of time in which
+// anything may write to it. The archive gets whatever the reads returned, so the
+// question is not "is the content right" but "can it be taken as one moment of
+// the file". The answer comes from looking at the file system twice — when the
+// file was opened and when the last byte was taken — and comparing. Nothing here
+// reads a clock: every value compared is one the file system reported.
+// ---------------------------------------------------------------------------
+
+/// A time as the file system reports it: whole seconds and nanoseconds since the
+/// epoch.
+type Stamp = (i64, i64);
+
+/// What the file system said about a file at one moment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Snapshot {
+    /// Size in bytes.
+    size: u64,
+    /// Modification time; `None` where the platform does not say.
+    ///
+    /// The status-change time is deliberately not kept: it also moves when a
+    /// file is unlinked, renamed over, linked or chmod-ed while it is read,
+    /// none of which touches what was read, and reporting those as changes
+    /// would mark an intact file as needing attention.
+    mtime: Option<Stamp>,
+    /// Which file this is: device and inode. `None` where the platform has none.
+    id: Option<FileId>,
+}
+
+impl Snapshot {
+    /// From the metadata of an open descriptor.
+    fn of(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                size: meta.len(),
+                mtime: Some((meta.mtime(), meta.mtime_nsec())),
+                id: FileId::of(meta),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let mtime = meta.modified().ok().and_then(|t| {
+                let d = t.duration_since(std::time::UNIX_EPOCH).ok()?;
+                Some((
+                    i64::try_from(d.as_secs()).ok()?,
+                    i64::from(d.subsec_nanos()),
+                ))
+            });
+            Self {
+                size: meta.len(),
+                mtime,
+                id: FileId::of(meta),
+            }
+        }
+    }
+
+    /// From a `stat` result, which is what `fstatat` gives for a path and which
+    /// `std` has no way to wrap in a `Metadata`.
+    ///
+    /// The fields are what `std`'s own `MetadataExt` reads out of the same
+    /// structure, so a snapshot taken this way compares equal to one taken from
+    /// the metadata of the same file.
+    #[cfg(unix)]
+    #[allow(clippy::unnecessary_cast)] // the widths differ by platform
+    fn of_stat(st: &libc::stat) -> Self {
+        Self {
+            size: u64::try_from(st.st_size).unwrap_or(0),
+            mtime: Some((st.st_mtime as i64, st.st_mtime_nsec as i64)),
+            id: Some(FileId {
+                dev: st.st_dev as u64,
+                ino: st.st_ino as u64,
+            }),
+        }
+    }
+}
+
+/// What a second look at a path found.
+///
+/// Three outcomes, kept apart: a path that is gone is a fact the pack can state
+/// (what was written is still the opened file, intact), while a look that could
+/// not be made says nothing about the file — and must not be taken for the
+/// first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Look {
+    /// The path names this.
+    Seen(Snapshot),
+    /// The path names nothing.
+    Gone,
+    /// The look could not be made; why, in words.
+    Failed(String),
+}
+
+/// Everything that is known to have changed about a file that was read, in the
+/// order [`ChangeKind`] declares the kinds. Empty means nothing did.
+///
+/// The one place this is decided. `scan_id` is the file the scan listed;
+/// `before` is the file as it was when opened and `after_fd` the same open
+/// descriptor once the read was done; `after_path` is what the path names by
+/// then. `padded` and `truncated` are the bytes the reader had to add or leave
+/// out to keep to `before`'s size.
+///
+/// - [`ChangeKind::ReplacedSinceScan`]: the file opened is not the file scanned.
+/// - [`ChangeKind::Shrank`] and [`ChangeKind::Grew`]: the read itself came up
+///   short or found more.
+/// - [`ChangeKind::Modified`]: the descriptor's modification time (or size)
+///   moved, and neither of the above already says so — a file written in place
+///   so that the read stayed the right length. The status-change time is not
+///   consulted (see [`Snapshot::mtime`]). A size that differs here, with nothing padded
+///   and nothing left out, changed after the last byte was taken.
+/// - [`ChangeKind::Replaced`]: the path names another file now. A path that
+///   names nothing ([`Look::Gone`]) is not a change: what was written is still
+///   the file that was opened, intact.
+/// - [`ChangeKind::NotRechecked`], last: a second look failed, at the
+///   descriptor or at the path, so the checks that depend on it were not made.
+///   The record says so instead of claiming nothing changed.
+fn change_between(
+    scan_id: Option<FileId>,
+    before: &Snapshot,
+    after_fd: &Result<Snapshot, String>,
+    after_path: &Look,
+    padded: u64,
+    truncated: u64,
+) -> Vec<ChangeKind> {
+    let different_file =
+        |a: Option<FileId>, b: Option<FileId>| matches!((a, b), (Some(a), Some(b)) if a != b);
+
+    let mut changes = Vec::new();
+    if different_file(scan_id, before.id) {
+        changes.push(ChangeKind::ReplacedSinceScan);
+    }
+    if padded > 0 {
+        changes.push(ChangeKind::Shrank {
+            padded_bytes: padded,
+        });
+    }
+    if truncated > 0 {
+        changes.push(ChangeKind::Grew {
+            truncated_bytes: truncated,
+        });
+    }
+    let read_was_exact = padded == 0 && truncated == 0;
+    if let Ok(after_fd) = after_fd
+        && read_was_exact
+        && (before.size != after_fd.size || before.mtime != after_fd.mtime)
+    {
+        changes.push(ChangeKind::Modified);
+    }
+    if let Look::Seen(p) = after_path
+        && different_file(before.id, p.id)
+    {
+        changes.push(ChangeKind::Replaced);
+    }
+
+    let mut not_rechecked = Vec::new();
+    if let Err(detail) = after_fd {
+        not_rechecked.push(format!("the open file: {detail}"));
+    }
+    if let Look::Failed(detail) = after_path {
+        not_rechecked.push(format!("the path: {detail}"));
+    }
+    if !not_rechecked.is_empty() {
+        changes.push(ChangeKind::NotRechecked {
+            detail: not_rechecked.join("; "),
+        });
+    }
+    changes
+}
+
+/// What `entry`'s path names now.
+///
+/// This is a second look at a file that has already been read and written, so a
+/// failure to make it must not abort a pack that has done the work: it is
+/// returned as [`Look::Failed`] (and logged as a warning), which
+/// [`change_between`] records as a change that could not be checked. A path that
+/// is simply gone — or behind a directory that is — is [`Look::Gone`]; an
+/// ancestor that was swapped for something that is not a directory is a look
+/// that could not be made.
+#[cfg(unix)]
+fn observe_path(root: &RootDir, entry: &Entry) -> Look {
+    let failed = |detail: String| {
+        tracing::warn!("could not look at {} after reading it: {detail}", entry.rel);
+        Look::Failed(detail)
+    };
+    let at = match locate(root, entry) {
+        Ok(Locate::Found(at)) => at,
+        Ok(Locate::Dropped(DropCause::Vanished)) => return Look::Gone,
+        Ok(Locate::Dropped(cause)) => return failed(cause.describe()),
+        Err(e) => return failed(e.to_string()),
+    };
+    match sys::stat_at(at.dirfd(), &at.name) {
+        Ok(snapshot) => Look::Seen(snapshot),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Look::Gone,
+        Err(e) => failed(e.to_string()),
+    }
+}
+
+/// What `entry`'s path names now, by path; see the unix version.
+#[cfg(not(unix))]
+fn observe_path(_root: &RootDir, entry: &Entry) -> Look {
+    match std::fs::symlink_metadata(&entry.abs) {
+        Ok(meta) => Look::Seen(Snapshot::of(&meta)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Look::Gone,
+        Err(e) => {
+            tracing::warn!("could not look at {} after reading it: {e}", entry.rel);
+            Look::Failed(e.to_string())
+        }
+    }
+}
+
+/// A point in the write that only a test can reach.
+///
+/// A file that changes *while it is being read* changes after it was opened and
+/// before the last byte is taken; a test cannot place a change there from the
+/// outside, so the write calls this once per file, right after the open.
+#[cfg(test)]
+mod hooks {
+    use std::cell::RefCell;
+
+    use crate::scan::Entry;
+
+    type Hook = Box<dyn Fn(&Entry)>;
+
+    thread_local! {
+        static AFTER_OPEN: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    /// Run `body` with `hook` called for each file just after it is opened.
+    pub(super) fn with_after_open<T>(
+        hook: impl Fn(&Entry) + 'static,
+        body: impl FnOnce() -> T,
+    ) -> T {
+        struct Clear;
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                AFTER_OPEN.with(|h| *h.borrow_mut() = None);
+            }
+        }
+        AFTER_OPEN.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+        let _clear = Clear;
+        body()
+    }
+
+    pub(super) fn after_open(entry: &Entry) {
+        AFTER_OPEN.with(|h| {
+            if let Some(hook) = h.borrow().as_ref() {
+                hook(entry);
+            }
+        });
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -646,6 +959,7 @@ mod sys {
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
     use std::path::PathBuf;
 
+    use super::Snapshot;
     use crate::scan::EntryClass;
 
     /// A component name as a C string. A NUL inside a name cannot be passed to
@@ -698,6 +1012,34 @@ mod sys {
                 // SAFETY: a zero return means the kernel filled in `st`.
                 let st = unsafe { st.assume_init() };
                 return Ok(EntryClass::of_mode(st.st_mode));
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+    }
+
+    /// What `name` is inside `dirfd` right now, without following it if it is a
+    /// link.
+    pub(super) fn stat_at(dirfd: RawFd, name: &CStr) -> io::Result<Snapshot> {
+        loop {
+            let mut st = MaybeUninit::<libc::stat>::uninit();
+            // SAFETY: `name` is a NUL-terminated string that lives across the
+            // call, `dirfd` is a descriptor the caller keeps open, and `st`
+            // points to writable storage the size of a `stat`.
+            let rc = unsafe {
+                libc::fstatat(
+                    dirfd,
+                    name.as_ptr(),
+                    st.as_mut_ptr(),
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            };
+            if rc == 0 {
+                // SAFETY: a zero return means the kernel filled in `st`.
+                let st = unsafe { st.assume_init() };
+                return Ok(Snapshot::of_stat(&st));
             }
             let err = io::Error::last_os_error();
             if err.kind() != io::ErrorKind::Interrupted {
@@ -2220,6 +2562,581 @@ mod tests {
                 .outcome,
             crate::integrity::VerifyOutcome::Verified { entries: 1 }
         ));
+    }
+
+    /// A canonical project root in a fresh temp dir, and the dir itself.
+    fn project() -> (TempDir, PathBuf) {
+        let dir = TempDir::new().expect("tempdir");
+        fs::create_dir_all(dir.path().join("proj")).expect("mkdir");
+        let root = fs::canonicalize(dir.path().join("proj")).expect("canonicalize");
+        (dir, root)
+    }
+
+    /// Scan `root`, run `change` once `rel` has been opened for reading, then
+    /// write — the file changes while it is being packed.
+    fn create_changing_while_open(
+        dir: &TempDir,
+        root: &Path,
+        rel: &'static str,
+        change: impl Fn(&Path) + 'static,
+    ) -> (CreateOptions, CreateReport) {
+        let opts = CreateOptions::new(root, dir.path().join("proj.pack"), "0.25.0");
+        let scanned = scan::scan_with(root, &opts.rules).expect("scan");
+        let path = root.join(rel);
+        let report = hooks::with_after_open(
+            move |entry| {
+                if entry.rel == rel {
+                    change(&path);
+                }
+            },
+            || create_from_scan(&opts, root, &scanned),
+        )
+        .expect("create");
+        (opts, report)
+    }
+
+    fn append(path: &Path, more: &str) {
+        use std::io::Write as _;
+        fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .expect("open")
+            .write_all(more.as_bytes())
+            .expect("append");
+    }
+
+    fn changed_of(report: &CreateReport, path: &str) -> Option<Vec<ChangeKind>> {
+        report
+            .changed_during_pack
+            .iter()
+            .find(|c| c.path == path)
+            .map(|c| c.changes.clone())
+    }
+
+    /// The archive at `out` verifies, with `entries` entries.
+    fn assert_verifies(out: &Path, entries: u64) {
+        assert!(
+            matches!(
+                crate::integrity::verify_archive(out).expect("verify").outcome,
+                crate::integrity::VerifyOutcome::Verified { entries: n } if n == entries
+            ),
+            "the archive must verify"
+        );
+    }
+
+    /// The body of the payload file `rel` as the archive holds it.
+    fn archived_body(archive: &Path, rel: &str) -> Vec<u8> {
+        let decoder = zstd::stream::Decoder::new(File::open(archive).expect("open")).expect("zstd");
+        let want = format!("{PAYLOAD_PREFIX}/{rel}");
+        for entry in tar::Archive::new(decoder).entries().expect("entries") {
+            let mut entry = entry.expect("entry");
+            if entry.path().expect("path").to_string_lossy() == want {
+                let mut body = Vec::new();
+                entry.read_to_end(&mut body).expect("read");
+                return body;
+            }
+        }
+        panic!("{rel} is not in the archive");
+    }
+
+    /// Reproduction for #4 P4, and the end-to-end case for growth: a file that
+    /// grows while it is being packed used to leave no trace beyond a log line —
+    /// the run read as a plain success. Now it is a record with `Grew`, the run
+    /// needs attention, the archive still verifies, and what is in it is the
+    /// file as it was when it was opened.
+    #[cfg(unix)]
+    #[test]
+    fn test_file_that_grows_while_being_packed_is_reported() {
+        let (dir, root) = project();
+        touch(&root.join("a.txt"), "0123456789");
+        touch(&root.join("b.txt"), "other");
+
+        let (opts, report) =
+            create_changing_while_open(&dir, &root, "a.txt", |p| append(p, "-and-more"));
+
+        assert_eq!(
+            changed_of(&report, "a.txt"),
+            Some(vec![ChangeKind::Grew { truncated_bytes: 1 }]),
+            "{:?}",
+            report.changed_during_pack
+        );
+        assert_eq!(report.changed_during_pack.len(), 1, "b.txt did not change");
+        assert_eq!(
+            report.attention,
+            vec![Attention::ChangedDuringPack {
+                path: "a.txt".to_string(),
+                changes: vec![ChangeKind::Grew { truncated_bytes: 1 }],
+            }]
+        );
+        assert_eq!(report.outcome(), Outcome::Attention);
+        assert_eq!(archived_body(&opts.out, "a.txt"), b"0123456789");
+        assert_verifies(&opts.out, 2);
+
+        // A later reader of the archive sees the same record and the same item.
+        let inspected = crate::inspect::inspect_report(&opts.out, true).expect("inspect");
+        assert_eq!(inspected.attention, report.attention);
+        assert_eq!(
+            crate::integrity::verify_archive(&opts.out)
+                .expect("verify")
+                .attention,
+            report.attention
+        );
+        let restored = crate::restore::restore(&crate::restore::RestoreOptions::new(
+            &opts.out,
+            dir.path().join("restored"),
+        ))
+        .expect("restore");
+        assert_eq!(restored.attention, report.attention);
+        assert!(restored.needs_attention());
+    }
+
+    /// A file that shrinks while it is being packed is zero-filled to the size
+    /// it had when it was opened, and the record says by how much.
+    #[cfg(unix)]
+    #[test]
+    fn test_file_that_shrinks_while_being_packed_is_reported() {
+        let (dir, root) = project();
+        touch(&root.join("a.txt"), "0123456789");
+
+        let (opts, report) = create_changing_while_open(&dir, &root, "a.txt", |p| {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(p)
+                .expect("open")
+                .set_len(4)
+                .expect("truncate");
+        });
+
+        assert_eq!(
+            changed_of(&report, "a.txt"),
+            Some(vec![ChangeKind::Shrank { padded_bytes: 6 }])
+        );
+        assert_eq!(report.outcome(), Outcome::Attention);
+        assert_eq!(archived_body(&opts.out, "a.txt"), b"0123\0\0\0\0\0\0");
+        assert_verifies(&opts.out, 1);
+    }
+
+    /// A file written in place while it is read, to the same length, is
+    /// `Modified`: the times moved and nothing else says so. The times are set
+    /// with `set_modified` rather than by waiting for the clock to tick, so the
+    /// test cannot depend on how coarse the file system's timestamps are.
+    #[cfg(unix)]
+    #[test]
+    fn test_file_modified_in_place_while_being_packed_is_reported() {
+        let (dir, root) = project();
+        touch(&root.join("a.txt"), "0123456789");
+
+        let (opts, report) = create_changing_while_open(&dir, &root, "a.txt", |p| {
+            let file = fs::OpenOptions::new().write(true).open(p).expect("open");
+            let was = file
+                .metadata()
+                .expect("metadata")
+                .modified()
+                .expect("mtime");
+            file.set_modified(was - std::time::Duration::from_secs(3600))
+                .expect("set_modified");
+        });
+
+        assert_eq!(
+            changed_of(&report, "a.txt"),
+            Some(vec![ChangeKind::Modified])
+        );
+        assert_eq!(report.outcome(), Outcome::Attention);
+        assert_verifies(&opts.out, 1);
+    }
+
+    /// A file renamed over after the scan — an editor's save — is packed as it
+    /// is now, recorded as `ReplacedSinceScan`, and is not something to look
+    /// at: the run is a plain success.
+    #[cfg(unix)]
+    #[test]
+    fn test_file_replaced_by_rename_after_the_scan_is_recorded_not_attention() {
+        let (dir, root) = project();
+        touch(&root.join("a.txt"), "old content");
+        touch(&root.join("b.txt"), "b");
+        let opts = CreateOptions::new(&root, dir.path().join("proj.pack"), "0.25.0");
+        let scanned = scan::scan_with(&root, &opts.rules).expect("scan");
+
+        touch(&root.join(".a.txt.tmp"), "the saved content");
+        fs::rename(root.join(".a.txt.tmp"), root.join("a.txt")).expect("rename");
+
+        let report = create_from_scan(&opts, &root, &scanned).expect("create");
+
+        assert_eq!(
+            changed_of(&report, "a.txt"),
+            Some(vec![ChangeKind::ReplacedSinceScan])
+        );
+        assert_eq!(report.changed_during_pack.len(), 1);
+        assert!(
+            report.attention.is_empty(),
+            "a rename-save is recorded, not attention: {:?}",
+            report.attention
+        );
+        assert_eq!(report.outcome(), Outcome::Success);
+        assert_eq!(archived_body(&opts.out, "a.txt"), b"the saved content");
+        assert_verifies(&opts.out, 2);
+
+        // The trailer has it, and a later reader that lists attention does not.
+        let TrailerState::Read(summary) = &report.record.trailer else {
+            panic!("the run wrote a trailer");
+        };
+        assert_eq!(summary.changed_during_pack, report.changed_during_pack);
+        assert!(
+            crate::inspect::inspect_report(&opts.out, true)
+                .expect("inspect")
+                .attention
+                .is_empty()
+        );
+    }
+
+    /// A path that names another file once the read is done is `Replaced`, and
+    /// what is in the archive is the file that was opened.
+    #[cfg(unix)]
+    #[test]
+    fn test_path_replaced_while_being_packed_is_reported() {
+        let (dir, root) = project();
+        touch(&root.join("a.txt"), "opened");
+
+        let (opts, report) = create_changing_while_open(&dir, &root, "a.txt", |p| {
+            let tmp = p.with_file_name(".a.txt.tmp");
+            fs::write(&tmp, "other file").expect("write");
+            fs::rename(&tmp, p).expect("rename");
+        });
+
+        // Taking the path away from the opened file also moves that file's
+        // status-change time (its link count dropped), so `Modified` may come
+        // with it on a file system that reports that; `Replaced` is always
+        // there, and last.
+        let changes = changed_of(&report, "a.txt").expect("a record for a.txt");
+        assert_eq!(changes.last(), Some(&ChangeKind::Replaced), "{changes:?}");
+        assert!(
+            changes
+                .iter()
+                .all(|c| matches!(c, ChangeKind::Modified | ChangeKind::Replaced)),
+            "{changes:?}"
+        );
+        assert_eq!(report.outcome(), Outcome::Attention);
+        assert_eq!(archived_body(&opts.out, "a.txt"), b"opened");
+        assert_verifies(&opts.out, 1);
+    }
+
+    /// A path that is gone once the read is done is not a change: the bytes
+    /// written are the opened file's, intact.
+    #[cfg(unix)]
+    #[test]
+    fn test_path_removed_while_being_packed_is_not_a_change() {
+        let (dir, root) = project();
+        touch(&root.join("a.txt"), "opened");
+
+        let (opts, report) = create_changing_while_open(&dir, &root, "a.txt", |p| {
+            fs::remove_file(p).expect("remove");
+        });
+
+        // Unlinking changes the file's status-change time, which the descriptor
+        // sees; the point is that the missing *path* is not itself reported.
+        let changes = changed_of(&report, "a.txt").unwrap_or_default();
+        assert!(!changes.contains(&ChangeKind::Replaced), "{changes:?}");
+        assert!(report.dropped_during_pack.is_empty());
+        assert_eq!(archived_body(&opts.out, "a.txt"), b"opened");
+        assert_verifies(&opts.out, 1);
+    }
+
+    /// A project nothing touches records no change at all.
+    #[test]
+    fn test_untouched_files_record_no_change() {
+        let (dir, root) = project();
+        touch(&root.join("a.txt"), "a");
+        touch(&root.join("sub/b.txt"), "b");
+        touch(&root.join("empty.txt"), "");
+
+        let report = create(&CreateOptions::new(
+            &root,
+            dir.path().join("proj.pack"),
+            "0.25.0",
+        ))
+        .expect("create");
+
+        assert!(report.changed_during_pack.is_empty());
+        assert_eq!(report.outcome(), Outcome::Success);
+    }
+
+    // ---- change_between ----------------------------------------------------
+
+    fn id(ino: u64) -> Option<FileId> {
+        Some(FileId { dev: 1, ino })
+    }
+
+    /// A snapshot of file `ino`, `size` bytes, modified at `mtime`. The last
+    /// argument is a status-change time the snapshot does not keep, so the
+    /// cases below can show it is ignored.
+    fn snap(ino: u64, size: u64, mtime: i64, _ctime: i64) -> Snapshot {
+        Snapshot {
+            size,
+            mtime: Some((mtime, 0)),
+            id: id(ino),
+        }
+    }
+
+    /// `change_between` with the second looks given as plain snapshots (the
+    /// descriptor's, and the path's when `path` is `Some`; `None` is a path that
+    /// is gone), the way every case below but the failed looks has them.
+    fn between(
+        scan_id: Option<FileId>,
+        before: &Snapshot,
+        after_fd: &Snapshot,
+        path: Option<&Snapshot>,
+        padded: u64,
+        truncated: u64,
+    ) -> Vec<ChangeKind> {
+        change_between(
+            scan_id,
+            before,
+            &Ok(after_fd.clone()),
+            &path.map_or(Look::Gone, |p| Look::Seen(p.clone())),
+            padded,
+            truncated,
+        )
+    }
+
+    #[test]
+    fn test_change_between_nothing_changed() {
+        let s = snap(7, 10, 100, 100);
+        assert_eq!(between(id(7), &s, &s.clone(), Some(&s), 0, 0), vec![]);
+        // Nothing to compare to is nothing found: no identity on the scan, and
+        // a path that is gone.
+        assert_eq!(between(None, &s, &s.clone(), None, 0, 0), vec![]);
+    }
+
+    #[test]
+    fn test_change_between_replaced_since_scan() {
+        let s = snap(7, 10, 100, 100);
+        assert_eq!(
+            between(id(3), &s, &s.clone(), Some(&s), 0, 0),
+            vec![ChangeKind::ReplacedSinceScan]
+        );
+        // A scan that had no identity cannot say the file was replaced.
+        assert_eq!(between(None, &s, &s.clone(), Some(&s), 0, 0), vec![]);
+    }
+
+    #[test]
+    fn test_change_between_shrank_and_grew() {
+        let s = snap(7, 10, 100, 100);
+        // The size moves with them, and mtime would too; neither adds `Modified`.
+        let moved = snap(7, 4, 200, 200);
+        assert_eq!(
+            between(id(7), &s, &moved, Some(&moved), 6, 0),
+            vec![ChangeKind::Shrank { padded_bytes: 6 }]
+        );
+        let moved = snap(7, 19, 200, 200);
+        assert_eq!(
+            between(id(7), &s, &moved, Some(&moved), 0, 1),
+            vec![ChangeKind::Grew { truncated_bytes: 1 }]
+        );
+    }
+
+    #[test]
+    fn test_change_between_modified_by_time() {
+        let s = snap(7, 10, 100, 100);
+        assert_eq!(
+            between(id(7), &s, &snap(7, 10, 101, 100), Some(&s), 0, 0),
+            vec![ChangeKind::Modified],
+            "mtime alone"
+        );
+        assert_eq!(
+            between(id(7), &s, &snap(7, 10, 100, 101), Some(&s), 0, 0),
+            Vec::<ChangeKind>::new(),
+            "ctime alone moves on unlink, chmod or a new link; it is not a change to what was read"
+        );
+    }
+
+    /// A size that moved after the last byte was taken, with nothing padded or
+    /// left out, is still a change.
+    #[test]
+    fn test_change_between_size_differs_without_padding_or_truncation() {
+        let s = snap(7, 10, 100, 100);
+        assert_eq!(
+            between(id(7), &s, &snap(7, 12, 100, 100), Some(&s), 0, 0),
+            vec![ChangeKind::Modified]
+        );
+    }
+
+    #[test]
+    fn test_change_between_replaced() {
+        let s = snap(7, 10, 100, 100);
+        let other = snap(9, 10, 100, 100);
+        assert_eq!(
+            between(id(7), &s, &s.clone(), Some(&other), 0, 0),
+            vec![ChangeKind::Replaced]
+        );
+        // The same inode on another device is another file.
+        let mut elsewhere = s.clone();
+        elsewhere.id = Some(FileId { dev: 2, ino: 7 });
+        assert_eq!(
+            between(id(7), &s, &s.clone(), Some(&elsewhere), 0, 0),
+            vec![ChangeKind::Replaced]
+        );
+    }
+
+    /// A path that is gone after the read says nothing, even though the file it
+    /// named was open the whole time.
+    #[test]
+    fn test_change_between_a_gone_path_is_not_a_change() {
+        let s = snap(7, 10, 100, 100);
+        assert_eq!(
+            change_between(id(7), &s, &Ok(s.clone()), &Look::Gone, 0, 0),
+            vec![]
+        );
+    }
+
+    /// A look that could not be made is not a look that found nothing: each
+    /// failure becomes a `NotRechecked`, and the checks that needed the look are
+    /// not made (a failed descriptor look cannot say `Modified`).
+    #[test]
+    fn test_change_between_a_failed_look_is_not_rechecked() {
+        let s = snap(7, 10, 100, 100);
+
+        assert_eq!(
+            change_between(
+                id(7),
+                &s,
+                &Err("EIO".to_string()),
+                &Look::Seen(s.clone()),
+                0,
+                0
+            ),
+            vec![ChangeKind::NotRechecked {
+                detail: "the open file: EIO".to_string()
+            }],
+            "the descriptor's look failed"
+        );
+        assert_eq!(
+            change_between(
+                id(7),
+                &s,
+                &Ok(s.clone()),
+                &Look::Failed("EACCES".to_string()),
+                0,
+                0
+            ),
+            vec![ChangeKind::NotRechecked {
+                detail: "the path: EACCES".to_string()
+            }],
+            "the path's look failed"
+        );
+        assert_eq!(
+            change_between(
+                id(7),
+                &s,
+                &Err("EIO".to_string()),
+                &Look::Failed("EACCES".to_string()),
+                0,
+                0
+            ),
+            vec![ChangeKind::NotRechecked {
+                detail: "the open file: EIO; the path: EACCES".to_string()
+            }],
+            "both failed: one record, both reasons"
+        );
+        // Last in the order, after what the looks that did work found.
+        assert_eq!(
+            change_between(
+                id(3),
+                &s,
+                &Ok(s.clone()),
+                &Look::Failed("EACCES".to_string()),
+                0,
+                1
+            ),
+            vec![
+                ChangeKind::ReplacedSinceScan,
+                ChangeKind::Grew { truncated_bytes: 1 },
+                ChangeKind::NotRechecked {
+                    detail: "the path: EACCES".to_string()
+                },
+            ]
+        );
+    }
+
+    /// Everything at once comes out in the order `ChangeKind` declares, and
+    /// `Modified` is left out because `Shrank` already says the file changed.
+    #[test]
+    fn test_change_between_several_at_once_in_declared_order() {
+        let before = snap(7, 10, 100, 100);
+        let after_fd = snap(7, 4, 200, 200);
+        let other = snap(9, 4, 200, 200);
+        assert_eq!(
+            between(id(3), &before, &after_fd, Some(&other), 6, 0),
+            vec![
+                ChangeKind::ReplacedSinceScan,
+                ChangeKind::Shrank { padded_bytes: 6 },
+                ChangeKind::Replaced,
+            ]
+        );
+        // Modified takes its place between Grew and Replaced when it applies.
+        assert_eq!(
+            between(id(3), &before, &snap(7, 10, 200, 100), Some(&other), 0, 0),
+            vec![
+                ChangeKind::ReplacedSinceScan,
+                ChangeKind::Modified,
+                ChangeKind::Replaced,
+            ]
+        );
+        // Both a short and a long read can be seen in one pass of a file that
+        // is rewritten; they come out as declared too.
+        assert_eq!(
+            between(id(7), &before, &after_fd, None, 2, 1),
+            vec![
+                ChangeKind::Shrank { padded_bytes: 2 },
+                ChangeKind::Grew { truncated_bytes: 1 },
+            ]
+        );
+    }
+
+    /// A snapshot taken from a path with `fstatat` equals one taken from the
+    /// open file's metadata, which is what makes the two comparable.
+    #[cfg(unix)]
+    #[test]
+    fn test_snapshot_from_a_path_equals_one_from_the_open_file() {
+        let (_dir, root) = project();
+        touch(&root.join("a.txt"), "0123456789");
+        let root_dir = RootDir::open(&root).expect("root");
+        let entry = entry_at(&root, "a.txt", EntryKind::File);
+
+        let OpenOutcome::Opened(file, meta) = open_regular(&root_dir, &entry).expect("open") else {
+            panic!("expected the file to open");
+        };
+        let from_fd = Snapshot::of(&file.metadata().expect("fstat"));
+        assert_eq!(from_fd, Snapshot::of(&meta));
+        assert_eq!(observe_path(&root_dir, &entry), Look::Seen(from_fd));
+
+        fs::remove_file(root.join("a.txt")).expect("remove");
+        assert_eq!(observe_path(&root_dir, &entry), Look::Gone);
+    }
+
+    /// A path that cannot be reached because a directory on the way was
+    /// replaced is a look that could not be made — not a path that is gone — and
+    /// a directory that is itself gone is `Gone`.
+    #[cfg(unix)]
+    #[test]
+    fn test_observe_path_tells_a_failed_look_from_a_gone_path() {
+        let (dir, root) = project();
+        touch(&root.join("d/x"), "x");
+        touch(&root.join("e/y"), "y");
+        let root_dir = RootDir::open(&root).expect("root");
+
+        fs::remove_dir_all(root.join("d")).expect("remove d");
+        std::os::unix::fs::symlink(dir.path(), root.join("d")).expect("symlink");
+        let look = observe_path(&root_dir, &entry_at(&root, "d/x", EntryKind::File));
+        assert!(
+            matches!(&look, Look::Failed(detail) if detail.contains("`d`")),
+            "{look:?}"
+        );
+
+        fs::remove_dir_all(root.join("e")).expect("remove e");
+        assert_eq!(
+            observe_path(&root_dir, &entry_at(&root, "e/y", EntryKind::File)),
+            Look::Gone
+        );
     }
 
     /// A dry run reads nothing, so it drops nothing.

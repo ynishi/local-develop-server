@@ -23,6 +23,7 @@
 //! | `SecretInCache` | yes | yes | - | - |
 //! | `OutsideSymlink` | yes | yes | - | - (restore tests `DanglingSymlink` here) |
 //! | `WorktreePackedSeparately`, `IsWorktree` | yes | yes | - | - (restore tests `MissingWorktree` and friends here) |
+//! | `ChangedDuringPack` | yes (trailer read) | yes (trailer read) | yes (trailer read) | yes (trailer read) |
 //! | `DroppedDuringPack` | yes (trailer read) | yes (trailer read) | yes (trailer read) | yes (trailer read) |
 //! | `TrailerUnreadable` (trailer present, broken) | - | yes | - (a failed check) | yes |
 //! | `Unverifiable` | - | - | verify adds it | - |
@@ -31,10 +32,14 @@
 //! `kept_over_secret`, `skipped_special` and `skipped_noise` appear nowhere:
 //! each is a decision someone made or debris nobody acts on, already recorded in
 //! the manifest.
+//!
+//! A file whose only recorded change is
+//! [`ChangeKind::ReplacedSinceScan`] is recorded in the trailer but is not an
+//! item either; see [`of_record`].
 
 use crate::integrity::UnverifiableReason;
 use crate::record::{PackRecord, TrailerState};
-use crate::trailer::DropCause;
+use crate::trailer::{ChangeKind, DropCause};
 
 /// One thing a caller should look at after an operation.
 ///
@@ -80,6 +85,17 @@ pub enum Attention {
     IsWorktree {
         /// Where the repository was on the machine the pack came from.
         parent_root: String,
+    },
+    /// A file is in the payload, but it changed while it was being packed, so
+    /// what was read of it may not be a consistent view of the file.
+    ///
+    /// The pack went on and the archive verifies; a consistent copy of a file
+    /// that is being written to has to be made by the caller beforehand.
+    ChangedDuringPack {
+        /// Path relative to the project root.
+        path: String,
+        /// Every change found, in the order [`ChangeKind`] declares them.
+        changes: Vec<ChangeKind>,
     },
     /// A path the scan meant to pack is not in the payload, because it changed
     /// or vanished before it could be read.
@@ -263,6 +279,22 @@ pub fn of_record(record: &PackRecord, op: Operation) -> Vec<Attention> {
 
     match &record.trailer {
         TrailerState::Read(trailer) => {
+            // A path whose only change is that the scan's file was replaced by
+            // another is recorded but not an item. What was packed is a complete
+            // read of the file that replaced it — typically an editor's
+            // rename-save — so nothing is torn, and listing every such file would
+            // bury the changes that matter (zero padding, a file written in
+            // place) in a tree where editors are busy.
+            items.extend(
+                trailer
+                    .changed_during_pack
+                    .iter()
+                    .filter(|c| c.changes != [ChangeKind::ReplacedSinceScan])
+                    .map(|c| Attention::ChangedDuringPack {
+                        path: c.path.clone(),
+                        changes: c.changes.clone(),
+                    }),
+            );
             items.extend(trailer.dropped_during_pack.iter().map(|d| {
                 Attention::DroppedDuringPack {
                     path: d.path.clone(),
@@ -294,7 +326,7 @@ mod tests {
         SpecialRecord, Stats, SymlinkRecord, WorktreeOrigin, WorktreeRecord,
     };
     use crate::record::TrailerSummary;
-    use crate::trailer::DroppedRecord;
+    use crate::trailer::{ChangedRecord, DroppedRecord};
 
     fn skip(path: &str) -> SkipRecord {
         SkipRecord {
@@ -368,11 +400,67 @@ mod tests {
 
     fn summary_with_drop() -> TrailerSummary {
         TrailerSummary {
+            changed_during_pack: Vec::new(),
             dropped_during_pack: vec![DroppedRecord {
                 path: "gone.txt".to_string(),
                 cause: DropCause::Vanished,
             }],
             written: Stats::default(),
+        }
+    }
+
+    fn changed_record(path: &str, changes: Vec<ChangeKind>) -> ChangedRecord {
+        ChangedRecord {
+            path: path.to_string(),
+            changes,
+        }
+    }
+
+    /// A trailer that records `changed` and nothing dropped.
+    fn summary_with_changes(changed: Vec<ChangedRecord>) -> TrailerSummary {
+        TrailerSummary {
+            changed_during_pack: changed,
+            dropped_during_pack: Vec::new(),
+            written: Stats::default(),
+        }
+    }
+
+    /// The item for a file that grew while it was packed.
+    fn grew() -> Attention {
+        Attention::ChangedDuringPack {
+            path: "log.txt".to_string(),
+            changes: vec![ChangeKind::Grew { truncated_bytes: 1 }],
+        }
+    }
+
+    /// The record that gives rise to [`grew`].
+    fn grew_record() -> ChangedRecord {
+        changed_record("log.txt", vec![ChangeKind::Grew { truncated_bytes: 1 }])
+    }
+
+    /// A record with a manifest that has nothing in it, so the trailer's items
+    /// are the only ones.
+    fn bare_record(summary: TrailerSummary) -> PackRecord {
+        PackRecord {
+            head: Manifest {
+                format_version: PACK_FORMAT_VERSION,
+                created_at: "2026-11-28T00:00:00Z".to_string(),
+                source_root: "/src/proj".to_string(),
+                project_name: "proj".to_string(),
+                lds_version: "0.25.0".to_string(),
+                digest: None,
+                stats: Stats::default(),
+                no_link_report_applied: Vec::new(),
+                kept_over_secret: Vec::new(),
+                skipped_cache: Vec::new(),
+                skipped_secret: Vec::new(),
+                skipped_noise: Vec::new(),
+                skipped_special: Vec::new(),
+                symlinks: Vec::new(),
+                worktrees: Vec::new(),
+                worktree_of: None,
+            },
+            trailer: TrailerState::Read(summary),
         }
     }
 
@@ -516,12 +604,140 @@ mod tests {
             ] {
                 let items = of_record(&record(state.clone()), op);
                 assert!(
-                    !items
-                        .iter()
-                        .any(|a| matches!(a, Attention::DroppedDuringPack { .. })),
+                    !items.iter().any(|a| matches!(
+                        a,
+                        Attention::DroppedDuringPack { .. } | Attention::ChangedDuringPack { .. }
+                    )),
                     "{state:?} {op:?}"
                 );
             }
+        }
+    }
+
+    /// A file that changed while it was packed is an item for every operation,
+    /// and only when the trailer was read — each operation, on its own.
+    #[test]
+    fn test_changed_file_is_an_item_for_every_operation() {
+        let read = bare_record(summary_with_changes(vec![grew_record()]));
+        for op in [
+            Operation::Create,
+            Operation::Inspect,
+            Operation::Verify,
+            Operation::Restore,
+        ] {
+            assert_eq!(of_record(&read, op), vec![grew()], "{op:?}");
+        }
+        // The same record seen by a reader that did not read the trailer: the
+        // head says nothing about it.
+        let mut head_only = read.clone();
+        head_only.trailer = TrailerState::NotRead;
+        for op in [Operation::Create, Operation::Inspect] {
+            assert!(of_record(&head_only, op).is_empty(), "{op:?}");
+        }
+    }
+
+    /// Every change a record lists is kept, in the order it was recorded, and
+    /// the changed items come before the dropped ones.
+    #[test]
+    fn test_changed_item_keeps_all_changes_and_precedes_dropped() {
+        let changes = vec![
+            ChangeKind::ReplacedSinceScan,
+            ChangeKind::Shrank { padded_bytes: 3 },
+            ChangeKind::Replaced,
+        ];
+        let mut summary = summary_with_changes(vec![changed_record("db", changes.clone())]);
+        summary.dropped_during_pack = summary_with_drop().dropped_during_pack;
+
+        let items = of_record(&bare_record(summary), Operation::Create);
+        assert_eq!(
+            items,
+            vec![
+                Attention::ChangedDuringPack {
+                    path: "db".to_string(),
+                    changes,
+                },
+                dropped(),
+            ]
+        );
+    }
+
+    /// A second look that could not be made is something to look at, even beside
+    /// `ReplacedSinceScan`: the record says the check was not made.
+    #[test]
+    fn test_not_rechecked_is_an_item_even_beside_replaced_since_scan() {
+        let changes = vec![
+            ChangeKind::ReplacedSinceScan,
+            ChangeKind::NotRechecked {
+                detail: "the path: denied".to_string(),
+            },
+        ];
+        let record = bare_record(summary_with_changes(vec![changed_record(
+            "saved.txt",
+            changes.clone(),
+        )]));
+        for op in [
+            Operation::Create,
+            Operation::Inspect,
+            Operation::Verify,
+            Operation::Restore,
+        ] {
+            assert_eq!(
+                of_record(&record, op),
+                vec![Attention::ChangedDuringPack {
+                    path: "saved.txt".to_string(),
+                    changes: changes.clone(),
+                }],
+                "{op:?}"
+            );
+        }
+    }
+
+    /// A file whose only change is that the scan's file was replaced is
+    /// recorded but is not something to look at: what was packed is a complete
+    /// read of the file that replaced it. Any other change beside it is.
+    #[test]
+    fn test_replaced_since_scan_alone_is_not_an_item() {
+        let only = changed_record("saved.txt", vec![ChangeKind::ReplacedSinceScan]);
+        let with_more = changed_record(
+            "busy.db",
+            vec![
+                ChangeKind::ReplacedSinceScan,
+                ChangeKind::Grew { truncated_bytes: 1 },
+            ],
+        );
+        let record = bare_record(summary_with_changes(vec![only, with_more.clone()]));
+        for op in [
+            Operation::Create,
+            Operation::Inspect,
+            Operation::Verify,
+            Operation::Restore,
+        ] {
+            assert_eq!(
+                of_record(&record, op),
+                vec![Attention::ChangedDuringPack {
+                    path: with_more.path.clone(),
+                    changes: with_more.changes.clone(),
+                }],
+                "{op:?}"
+            );
+        }
+
+        let quiet = bare_record(summary_with_changes(vec![changed_record(
+            "saved.txt",
+            vec![ChangeKind::ReplacedSinceScan],
+        )]));
+        for op in [
+            Operation::Create,
+            Operation::Inspect,
+            Operation::Verify,
+            Operation::Restore,
+        ] {
+            assert!(of_record(&quiet, op).is_empty(), "{op:?}");
+            assert_eq!(
+                Outcome::from_attention(&of_record(&quiet, op)),
+                Outcome::Success,
+                "{op:?}"
+            );
         }
     }
 
@@ -541,6 +757,7 @@ mod tests {
                     Attention::SecretNotCarried { path }
                     | Attention::SecretInCache { path, .. }
                     | Attention::OutsideSymlink { path, .. }
+                    | Attention::ChangedDuringPack { path, .. }
                     | Attention::DroppedDuringPack { path, .. } => vec![path],
                     _ => Vec::new(),
                 };

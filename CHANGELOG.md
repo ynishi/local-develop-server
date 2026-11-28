@@ -26,6 +26,18 @@ All notable changes to this project will be documented in this file.
   for any run that succeeded. `inspect --exit-code` reads the whole archive so
   the trailer's items count; `inspect --json` says in `trailer` and
   `attention_complete` whether it did (#4)
+- `lds pack create` reports files that changed while they were being packed.
+  Each file is looked at when it is opened and again once it is read, and the
+  trailer records what differed in `changed_during_pack` (also on `pack_create`
+  and, once the trailer is read, `pack_inspect`): `shrank` (zero-filled),
+  `grew` (the added bytes are left out), `modified` (its modification time
+  moved), `replaced_since_scan` (another file was put at the path after the
+  scan, as an editor's save does), `replaced` (the path names another file after
+  the read) and `not_rechecked` (the second look itself failed, so nothing is
+  known). The run is not failed and the archive still verifies; the item is in
+  `attention`, except for a file whose only change is `replaced_since_scan`,
+  which is recorded but needs nothing. A consistent snapshot of a live database
+  remains the caller's job (#4)
 
 ### Changed
 

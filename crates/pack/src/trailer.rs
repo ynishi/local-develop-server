@@ -150,6 +150,132 @@ impl DropCause {
     }
 }
 
+/// One way a file was found to have changed while it was being packed.
+///
+/// A file in the payload was read once, from one open descriptor. These say
+/// that what was read may not be the file as it was when the read began, or as
+/// it is now. A record lists every one that applies, in the order declared here
+/// (see [`ChangedRecord`]).
+///
+/// Each is a fact about the file system observed twice, never about a clock:
+/// nothing here depends on what time it is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "change", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ChangeKind {
+    /// The file opened is not the file the scan listed: another file was put at
+    /// the path (an editor's rename-save, say) after the scan.
+    ///
+    /// What was packed is a complete read of the file that is there now, so
+    /// nothing is torn or lost; the record says only that the scan's view of
+    /// the path is stale.
+    ReplacedSinceScan,
+    /// The file ended before the size it had when it was opened: the rest of
+    /// the entry is zeroes.
+    Shrank {
+        /// Bytes of zero padding in the archive.
+        padded_bytes: u64,
+    },
+    /// The file had more than the size it had when it was opened: what was
+    /// added is not in the archive.
+    Grew {
+        /// Bytes left out. A lower bound: once one byte past the end is seen
+        /// the rest is not read, so any amount of growth is `1`.
+        truncated_bytes: u64,
+    },
+    /// The file's modification time moved while it was read, without it ending
+    /// short or running long: it was written in place, so the bytes read may mix
+    /// old and new.
+    ///
+    /// A size change that left the read exact — the file grew or shrank after
+    /// the last byte was taken — is this too. Never reported beside
+    /// [`Self::Shrank`] or [`Self::Grew`], which already say the file changed.
+    Modified,
+    /// When the read was done the path named a different file than the one that
+    /// was read. The content is that of the file that was opened.
+    ///
+    /// A path that is simply gone by then is not a change: the bytes written are
+    /// still the bytes of the file that was opened.
+    Replaced,
+    /// A second look at the file, after it was read, could not be made, so the
+    /// checks that depend on it were not.
+    ///
+    /// This says nothing changed *that was seen*, not that nothing changed:
+    /// without it a failed look would read as a clean one. The pack itself is
+    /// not affected — the content was already written.
+    NotRechecked {
+        /// What could not be looked at, and why, in words.
+        detail: String,
+    },
+    /// A change written by a newer build that this one has no name for.
+    ///
+    /// Never written by this build; it exists so that a trailer from a newer
+    /// one still parses, instead of failing verification over a word.
+    #[serde(other)]
+    Other,
+}
+
+impl ChangeKind {
+    /// A short phrase for people, as in "`path` (shrank while it was being
+    /// read, 5 byte(s) zero-filled)".
+    pub fn describe(&self) -> String {
+        match self {
+            Self::ReplacedSinceScan => {
+                "replaced by another file after the scan; the new file was packed".to_string()
+            }
+            Self::Shrank { padded_bytes } => {
+                format!("shrank while being read, {padded_bytes} byte(s) zero-filled")
+            }
+            Self::Grew { truncated_bytes } => format!(
+                "grew while being read, content past its size at the start left out \
+                 (at least {truncated_bytes} byte(s))"
+            ),
+            Self::Modified => "modified while being read".to_string(),
+            Self::Replaced => {
+                "replaced by another file once it had been read; the original was packed"
+                    .to_string()
+            }
+            Self::NotRechecked { detail } => {
+                format!("could not be looked at again after it was read: {detail}")
+            }
+            Self::Other => "changed (in a way this lds has no name for)".to_string(),
+        }
+    }
+}
+
+/// A file that went into the payload and was found to have changed while it
+/// was being packed.
+///
+/// Unlike a [`DroppedRecord`] the path *is* in the archive: this says its
+/// content is the file as read, which may not be what was on disk at any one
+/// moment (a database being written to is the usual case). Producing a
+/// consistent copy is the caller's job; this is what tells them it was needed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangedRecord {
+    /// Path relative to the project root.
+    pub path: String,
+    /// Every change found, in the order the variants of [`ChangeKind`] are
+    /// declared. Never empty in a record this build writes.
+    pub changes: Vec<ChangeKind>,
+}
+
+impl ChangedRecord {
+    /// The changes in words, as in `a.txt  (grew while being read; ...)`:
+    /// each change's own phrase, joined by `"; "`.
+    pub fn describe(&self) -> String {
+        describe_changes(&self.changes)
+    }
+}
+
+/// Each change's own phrase, joined by `"; "`.
+pub fn describe_changes(changes: &[ChangeKind]) -> String {
+    changes
+        .iter()
+        .map(ChangeKind::describe)
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 /// A path the scan listed for the payload that did not make it, with the cause.
 ///
 /// The cause is flattened into the record, so a record reads
@@ -166,8 +292,8 @@ pub struct DroppedRecord {
 
 /// The trailer as stored.
 ///
-/// Later additions (what changed while the pack ran) are new
-/// `#[serde(default)]` fields, so a trailer without them still parses.
+/// Later additions are new `#[serde(default)]` fields, so a trailer without
+/// them still parses.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Trailer {
     /// Lowercase hex SHA-256 of the exact bytes of the `pack.toml` text that
@@ -181,6 +307,14 @@ pub(crate) struct Trailer {
     /// What was actually written, as opposed to the scan's plan in the
     /// manifest's own `stats`.
     pub(crate) written: Stats,
+    /// Files that are in the payload but were found to have changed while they
+    /// were being packed, and how.
+    ///
+    /// The entry for such a path is in [`Self::entries`] with the digest of what
+    /// was read, so verification passes: this list is how a reader learns that
+    /// what was read may not be a consistent view of the file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) changed_during_pack: Vec<ChangedRecord>,
     /// Paths the scan meant to pack that were not written, and why.
     ///
     /// Such a path has no record in [`Self::entries`] and no entry in the
@@ -255,8 +389,22 @@ mod tests {
                 symlink_count: 1,
                 total_bytes: 12,
             },
+            changed_during_pack: Vec::new(),
             dropped_during_pack: Vec::new(),
         }
+    }
+
+    fn every_change() -> Vec<ChangeKind> {
+        vec![
+            ChangeKind::ReplacedSinceScan,
+            ChangeKind::Shrank { padded_bytes: 5 },
+            ChangeKind::Grew { truncated_bytes: 1 },
+            ChangeKind::Modified,
+            ChangeKind::Replaced,
+            ChangeKind::NotRechecked {
+                detail: "the path: permission denied".to_string(),
+            },
+        ]
     }
 
     fn every_cause() -> Vec<DroppedRecord> {
@@ -348,6 +496,87 @@ mod tests {
                 "became a regular file",
                 "`d` on the way to it is no longer a directory",
             ]
+        );
+    }
+
+    /// Every change survives the trailer's TOML, with its payload, and a record
+    /// with several keeps them in order.
+    #[test]
+    fn test_changed_records_round_trip() {
+        let mut original = sample();
+        original.changed_during_pack = vec![
+            ChangedRecord {
+                path: "db.sqlite".to_string(),
+                changes: every_change(),
+            },
+            ChangedRecord {
+                path: "log.txt".to_string(),
+                changes: vec![ChangeKind::Grew { truncated_bytes: 1 }],
+            },
+        ];
+
+        let text = original.to_toml().expect("serialize");
+        let parsed = Trailer::from_toml(&text).expect("parse");
+
+        assert_eq!(parsed.changed_during_pack, original.changed_during_pack);
+        assert!(
+            text.contains("change = \"shrank\"") && text.contains("padded_bytes = 5"),
+            "a change is a snake_case tag with its own fields beside it: {text}"
+        );
+    }
+
+    /// A trailer that records no change writes no such key, and one that
+    /// predates the key parses with an empty list.
+    #[test]
+    fn test_trailer_without_changed_records_stays_clean() {
+        let text = sample().to_toml().expect("serialize");
+        assert!(!text.contains("changed_during_pack"), "{text}");
+        assert!(
+            Trailer::from_toml(&text)
+                .expect("parse")
+                .changed_during_pack
+                .is_empty()
+        );
+    }
+
+    /// A change written by a newer build still parses, so an older lds does not
+    /// call the archive's trailer unreadable over a word.
+    #[test]
+    fn test_unknown_change_from_a_newer_build_parses() {
+        let mut text = sample().to_toml().expect("serialize");
+        text.push_str(
+            "\n[[changed_during_pack]]\npath = \"a\"\n\
+             changes = [{ change = \"grew\", truncated_bytes = 2 }, { change = \"teleported\" }]\n",
+        );
+        let parsed = Trailer::from_toml(&text).expect("parse");
+        assert_eq!(
+            parsed.changed_during_pack[0].changes,
+            vec![ChangeKind::Grew { truncated_bytes: 2 }, ChangeKind::Other]
+        );
+    }
+
+    /// The words used in reports.
+    #[test]
+    fn test_change_describe() {
+        let words: Vec<String> = every_change().iter().map(ChangeKind::describe).collect();
+        assert_eq!(
+            words,
+            [
+                "replaced by another file after the scan; the new file was packed",
+                "shrank while being read, 5 byte(s) zero-filled",
+                "grew while being read, content past its size at the start left out (at least 1 byte(s))",
+                "modified while being read",
+                "replaced by another file once it had been read; the original was packed",
+                "could not be looked at again after it was read: the path: permission denied",
+            ]
+        );
+        let record = ChangedRecord {
+            path: "x".to_string(),
+            changes: vec![ChangeKind::Modified, ChangeKind::Replaced],
+        };
+        assert_eq!(
+            record.describe(),
+            "modified while being read; replaced by another file once it had been read; the original was packed"
         );
     }
 

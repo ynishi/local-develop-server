@@ -823,6 +823,7 @@ mod tests {
                 })
                 .collect(),
             written: Stats::default(),
+            changed_during_pack: Vec::new(),
             dropped_during_pack: Vec::new(),
         }
     }
