@@ -6,6 +6,20 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+### Changed
+
+### Deprecated
+
+### Removed
+
+### Fixed
+
+### Security
+
+## [0.25.0] - 2026-11-28
+
+### Added
+
 - `lds pack verify <archive>` and the `pack_verify` MCP tool check an archive
   against its own digests, from the archive alone. Every archive now ends with
   a trailer (`pack.trailer.toml`, outside `payload/`) recording the SHA-256 of
