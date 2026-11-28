@@ -6,13 +6,107 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- `lds pack verify <archive>` and the `pack_verify` MCP tool check an archive
+  against its own digests, from the archive alone. Every archive now ends with
+  a trailer (`pack.trailer.toml`, outside `payload/`) recording the SHA-256 of
+  each packed file, the kind of every other entry and the hash of the manifest,
+  and the zstd stream carries a frame checksum; verify reads the whole archive
+  and reports truncation, corruption and content mismatch. An archive written
+  before digests existed reports `unverifiable`, neither a pass nor a failure.
+  `pack inspect` reads only the manifest and now says it does not check
+  integrity. `PACK_FORMAT_VERSION` stays 2: older readers skip the trailer and
+  ignore the new manifest `digest` key (#4)
+- `lds pack create`, `restore`, `inspect` and `verify` take `--json`, which
+  prints one JSON document with the same fields the MCP tools return, and
+  `--exit-code`, which exits 3 when the run succeeded but has items needing
+  attention (a secret that was not carried, a link that leaves the project, a
+  path that vanished while packing, an archive that cannot be verified, ...).
+  Every result now carries `needs_attention` and an `attention` list, each item
+  tagged by `kind`. Without the flags nothing changes: text output, and exit 0
+  for any run that succeeded. `inspect --exit-code` reads the whole archive so
+  the trailer's items count; `inspect --json` says in `trailer` and
+  `attention_complete` whether it did (#4)
+- `lds pack create` reports files that changed while they were being packed.
+  Each file is looked at when it is opened and again once it is read, and the
+  trailer records what differed in `changed_during_pack` (also on `pack_create`
+  and, once the trailer is read, `pack_inspect`): `shrank` (zero-filled),
+  `grew` (the added bytes are left out), `modified` (its modification time
+  moved), `replaced_since_scan` (another file was put at the path after the
+  scan, as an editor's save does), `replaced` (the path names another file after
+  the read) and `not_rechecked` (the second look itself failed, so nothing is
+  known). The run is not failed and the archive still verifies; the item is in
+  `attention`, except for a file whose only change is `replaced_since_scan`,
+  which is recorded but needs nothing. A consistent snapshot of a live database
+  remains the caller's job (#4)
+- `lds pack create` takes repeatable `--secret-glob`, `--cache-dir`, `--keep`
+  and `--no-link-report`, which add rules for that one run and root without
+  touching `config.toml`. They combine with `[pack]` by the same rule
+  (additions add, `keep` subtracts) and are recorded in the manifest's new
+  `command_line_rules` key, also returned by `pack create --json`, `pack
+  inspect --json` and the MCP results; the key is absent from the manifest when
+  no flag was given. The MCP `pack_create` tool is unchanged (#4)
+- `lds pack restore <archive> [PATHS]...` restores only what the paths select.
+  Paths are globs relative to the project root (`*` stays within one path
+  component, `**` crosses them) and a directory selects everything under it.
+  `--dry-run` names the same entries the restore would write. A pattern that
+  matches nothing the archive knows about is an error and nothing is written,
+  the destination directory included; one that names only a secret the pack did
+  not carry (or a cache or lost path it records) writes nothing for it and is
+  reported in the usual lists and attention items. A partial restore wires no worktree: a worktree pointer
+  file the selection reaches is left unwritten and listed in the result's new
+  `pointers_not_restored` (and as a `pointer_not_restored` attention item);
+  `would_remain` is empty and the other lists are limited to the selection. The
+  result also gains `selection_patterns`, empty for a whole restore. The MCP
+  `pack_restore` tool still restores the whole pack (#4)
+
 ### Changed
+
+- `RestoreOptions` has a new public field `selection` (`Selection::All` from
+  `RestoreOptions::new`), `RestoreReport` gains `selection_patterns` and
+  `pointers_not_restored`, `Attention` gains `PointerNotRestored`, and
+  `Operation::Restore` now carries the `Selection` it is for, so code that builds
+  these with a struct literal or matches them exhaustively must be updated (#4)
+- The `pack_create`, `pack_restore` and `pack_inspect` MCP tools now return
+  structured content with an output schema, as `pack_verify` does, in place of
+  a hand-written key list in the description. The text content is the same
+  fields, now as compact JSON; each result gains `needs_attention` and
+  `attention` (and `pack_inspect` also `digest`, `trailer` and
+  `attention_complete`), and every existing key keeps its name and shape (#4)
 
 ### Deprecated
 
 ### Removed
 
 ### Fixed
+
+- `pack create` writes the archive beside the output path and renames it into
+  place only when the run succeeds. A failed run used to leave a partial
+  archive at the output path, whose intact manifest made `inspect` report it
+  as fine, and truncated any archive already there; now the output path holds
+  either the previous archive or the complete new one (#4).
+- `pack create`: a staging file (`.<name>.pack.XXXXXX.partial`) left behind by
+  an interrupted run is no longer packed by the next run, and is recorded as
+  skipped noise. A symlinked output path is written through instead of being
+  replaced, and an existing archive's mode is kept when it is replaced. The
+  archive is replaced by rename rather than rewritten in place, so a read-only
+  archive is replaced, other hard links to it keep the old contents, and its
+  owner is not carried over (#4).
+- `pack create` no longer corrupts the archive when a file shrinks or grows
+  while it is being read. The tar header took the file's size at open time and
+  the body was copied until the file ended, so a file that changed in between
+  left the two disagreeing and every following entry unreadable; the body is
+  now exactly the size in the header — zero-filled if the file got shorter, cut
+  if it got longer (#4).
+- `pack create` no longer aborts on a socket, fifo or device in the project
+  root. They were opened as if they were files, which failed on a socket and
+  blocked forever on a fifo, so a directory holding a running program's state
+  could not be packed at all. They are never opened now; each is recorded in the
+  manifest's `skipped_special` with its kind and shown by `create` and
+  `inspect`. Files are also opened without following links, one directory at a
+  time from the project root, so a file or directory swapped for a link while
+  the pack runs cannot pull in anything from outside the root; a path that
+  vanished or changed into something else is listed in `dropped_during_pack`
+  (#4).
 
 ### Security
 

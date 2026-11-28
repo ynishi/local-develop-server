@@ -14,6 +14,7 @@
 //! | cache directory | not packed, recorded with the file count, size, and any credentials that went with it |
 //! | secret file | not packed, reported; moving credentials is the operator's own business |
 //! | OS debris (`.DS_Store`) | not packed, recorded; nothing to act on, but nothing leaves untraced either |
+//! | socket, fifo, device | never opened, not packed, recorded with its kind; there is no content to carry and opening a fifo would block |
 //! | symlink | packed as a link, never dereferenced; recorded so restore can report dangles |
 //! | `no_link_report` path | packed as links, left out of the link report; the rule that did so is recorded |
 //!
@@ -34,12 +35,131 @@ use walkdir::WalkDir;
 
 use crate::error::PackError;
 use crate::manifest::{
-    CacheRecord, KeptOverSecret, SkipRecord, SymlinkRecord, WorktreeOrigin, WorktreeRecord,
+    CacheRecord, KeptOverSecret, SkipRecord, SpecialKind, SpecialRecord, SymlinkRecord,
+    WorktreeOrigin, WorktreeRecord,
 };
 use crate::rules::{FileVerdict, PackRules};
 
 /// OS debris that is neither cache nor content: dropped, but recorded.
 const NOISE_FILES: &[&str] = &[".DS_Store", "Thumbs.db"];
+
+/// What a path is on disk, as far as packing it is concerned.
+///
+/// This is the one place a [`std::fs::FileType`] is turned into a decision: the
+/// scan asks it of what it finds with `lstat`, and `create` asks it again of
+/// what it actually opened, because the two looks can disagree on a live system.
+/// Everything that is not a regular file, a directory or a symlink is
+/// [`Self::Special`] — including whatever a platform has that this crate has not
+/// heard of — so that the default for the unknown is "do not open it".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryClass {
+    /// A regular file: the only thing whose content is read.
+    Regular,
+    /// A directory.
+    Dir,
+    /// A symlink, packed as a link and never followed.
+    Symlink,
+    /// A socket, fifo or device: recorded, never opened.
+    Special(SpecialKind),
+}
+
+impl EntryClass {
+    /// Classify a file type obtained without following links (`lstat`,
+    /// `fstat` on an opened descriptor, or `fstatat` with `AT_SYMLINK_NOFOLLOW`).
+    pub fn of(file_type: std::fs::FileType) -> Self {
+        Self::from_type(TypeOf::of_file_type(file_type))
+    }
+
+    /// The decision itself, made once on the type whatever it was read from.
+    fn from_type(t: TypeOf) -> Self {
+        match t {
+            TypeOf::Regular => Self::Regular,
+            TypeOf::Dir => Self::Dir,
+            TypeOf::Symlink => Self::Symlink,
+            TypeOf::Socket => Self::Special(SpecialKind::Socket),
+            TypeOf::Fifo => Self::Special(SpecialKind::Fifo),
+            TypeOf::CharDevice => Self::Special(SpecialKind::CharDevice),
+            TypeOf::BlockDevice => Self::Special(SpecialKind::BlockDevice),
+            TypeOf::Other => Self::Special(SpecialKind::Unknown),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl EntryClass {
+    /// Classify the `st_mode` of a raw `stat` that did not follow links.
+    ///
+    /// The `*at` calls `create` uses return raw `stat` structures, from which
+    /// std offers no way to build a [`std::fs::FileType`]. Only reading the
+    /// type differs from [`Self::of`]; the decision is the same function.
+    pub(crate) fn of_mode(mode: libc::mode_t) -> Self {
+        Self::from_type(TypeOf::of_mode(mode))
+    }
+}
+
+/// The type of a file-system object, as the platform reports it, before any
+/// decision is made about it.
+///
+/// Two readers fill it in — a std [`std::fs::FileType`] and the mode bits of a
+/// raw `stat` — and [`EntryClass::from_type`] alone turns it into a decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TypeOf {
+    Regular,
+    Dir,
+    Symlink,
+    Socket,
+    Fifo,
+    CharDevice,
+    BlockDevice,
+    Other,
+}
+
+impl TypeOf {
+    fn of_file_type(file_type: std::fs::FileType) -> Self {
+        if file_type.is_file() {
+            return Self::Regular;
+        }
+        if file_type.is_dir() {
+            return Self::Dir;
+        }
+        if file_type.is_symlink() {
+            return Self::Symlink;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileTypeExt;
+            if file_type.is_socket() {
+                return Self::Socket;
+            }
+            if file_type.is_fifo() {
+                return Self::Fifo;
+            }
+            if file_type.is_char_device() {
+                return Self::CharDevice;
+            }
+            if file_type.is_block_device() {
+                return Self::BlockDevice;
+            }
+        }
+        // Without `FileTypeExt` nothing more can be told apart, so nothing is
+        // guessed.
+        Self::Other
+    }
+
+    #[cfg(unix)]
+    fn of_mode(mode: libc::mode_t) -> Self {
+        match mode & libc::S_IFMT {
+            libc::S_IFREG => Self::Regular,
+            libc::S_IFDIR => Self::Dir,
+            libc::S_IFLNK => Self::Symlink,
+            libc::S_IFSOCK => Self::Socket,
+            libc::S_IFIFO => Self::Fifo,
+            libc::S_IFCHR => Self::CharDevice,
+            libc::S_IFBLK => Self::BlockDevice,
+            _ => Self::Other,
+        }
+    }
+}
 
 /// What a scanned path is, for the purpose of writing the archive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +183,57 @@ pub struct Entry {
     pub kind: EntryKind,
     /// Size in bytes for regular files, `0` otherwise.
     pub size: u64,
+    /// Which file-system object the path named when the scan looked.
+    ///
+    /// What a later look can be compared to, to tell "the same file" from "a
+    /// different file at the same path". `None` when there is nothing to
+    /// compare: the platform has no device and inode numbers, or the entry
+    /// vanished between being listed and being looked at.
+    pub id: Option<FileId>,
+}
+
+/// A file-system object's identity: the device it is on and its inode there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileId {
+    /// Device number.
+    pub dev: u64,
+    /// Inode number on that device.
+    pub ino: u64,
+}
+
+impl FileId {
+    /// The identity in a metadata read without following links, where the
+    /// platform has one.
+    pub fn of(meta: &std::fs::Metadata) -> Option<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some(Self {
+                dev: meta.dev(),
+                ino: meta.ino(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = meta;
+            None
+        }
+    }
+}
+
+/// `lstat` a walked entry.
+///
+/// An entry that vanished between being listed and being looked at has no
+/// metadata, which the write step will record as vanished; any other failure
+/// is an error, not a zero that would read as a real identity or size.
+fn lstat(entry: &walkdir::DirEntry) -> Result<Option<std::fs::Metadata>, PackError> {
+    match entry.metadata() {
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.io_error().map(std::io::Error::kind) == Some(std::io::ErrorKind::NotFound) => {
+            Ok(None)
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Result of classifying a project root.
@@ -76,6 +247,8 @@ pub struct Scan {
     pub skipped_secret: Vec<SkipRecord>,
     /// OS debris that was dropped — recorded so nothing leaves without a trace.
     pub skipped_noise: Vec<SkipRecord>,
+    /// Sockets, fifos and devices, never opened and never packed.
+    pub skipped_special: Vec<SpecialRecord>,
     /// Every symlink found, one record each, except those a `no_link_report`
     /// glob covered.
     pub symlinks: Vec<SymlinkRecord>,
@@ -200,72 +373,97 @@ pub fn scan_with(root: &Path, rules: &PackRules) -> Result<Scan, PackError> {
             continue;
         }
 
-        let file_type = entry.file_type();
+        // A staging file a killed `create` left behind: the default output
+        // lands in the root, so the next run would pack it.
+        if entry.file_type().is_file() && crate::create::is_staging_name(&name) {
+            scan.skipped_noise.push(SkipRecord {
+                path: rel,
+                reason: "partial archive left by an interrupted pack".to_string(),
+            });
+            continue;
+        }
 
-        if file_type.is_symlink() {
-            let target = std::fs::read_link(&abs)?;
-            // A link the operator declared expected is packed like any other,
-            // just not reported. The rule that made that call is recorded, so
-            // "no links here" and "links hidden here" stay distinguishable.
-            match rules.no_link_report_match(&name, &rel) {
-                Some(glob) => {
-                    if !scan.no_link_report_applied.iter().any(|g| g == glob) {
-                        scan.no_link_report_applied.push(glob.to_string());
+        match EntryClass::of(entry.file_type()) {
+            // Neither opened nor looked at by the secret rules: there is no
+            // content for a rule to be about, and opening a fifo would block.
+            EntryClass::Special(kind) => {
+                scan.skipped_special.push(SpecialRecord { path: rel, kind });
+            }
+            EntryClass::Symlink => {
+                let target = std::fs::read_link(&abs)?;
+                // A link the operator declared expected is packed like any
+                // other, just not reported. The rule that made that call is
+                // recorded, so "no links here" and "links hidden here" stay
+                // distinguishable.
+                match rules.no_link_report_match(&name, &rel) {
+                    Some(glob) => {
+                        if !scan.no_link_report_applied.iter().any(|g| g == glob) {
+                            scan.no_link_report_applied.push(glob.to_string());
+                        }
                     }
+                    None => scan.symlinks.push(SymlinkRecord {
+                        path: rel.clone(),
+                        target: target.to_string_lossy().into_owned(),
+                        outside_root: resolves_outside(root, &abs, &target),
+                    }),
                 }
-                None => scan.symlinks.push(SymlinkRecord {
-                    path: rel.clone(),
-                    target: target.to_string_lossy().into_owned(),
-                    outside_root: resolves_outside(root, &abs, &target),
-                }),
-            }
-            scan.entries.push(Entry {
-                rel,
-                abs,
-                kind: EntryKind::Symlink,
-                size: 0,
-            });
-            continue;
-        }
-
-        if file_type.is_dir() {
-            scan.entries.push(Entry {
-                rel,
-                abs,
-                kind: EntryKind::Dir,
-                size: 0,
-            });
-            continue;
-        }
-
-        match rules.classify(&name, &rel) {
-            FileVerdict::Secret { pattern } => {
-                scan.skipped_secret.push(SkipRecord {
-                    path: rel,
-                    reason: format!("secret pattern: {pattern}"),
+                let id = lstat(&entry)?.as_ref().and_then(FileId::of);
+                scan.entries.push(Entry {
+                    rel,
+                    abs,
+                    kind: EntryKind::Symlink,
+                    size: 0,
+                    id,
                 });
-                continue;
             }
-            // Packed, because the operator asked for it — and recorded, because
-            // this is the only way a file the secret rules named gets in.
-            FileVerdict::KeptOverSecret {
-                keep_pattern,
-                secret_pattern,
-            } => scan.kept_over_secret.push(KeptOverSecret {
-                path: rel.clone(),
-                keep_pattern,
-                secret_pattern,
-            }),
-            FileVerdict::Ordinary => {}
-        }
+            EntryClass::Dir => {
+                let id = lstat(&entry)?.as_ref().and_then(FileId::of);
+                scan.entries.push(Entry {
+                    rel,
+                    abs,
+                    kind: EntryKind::Dir,
+                    size: 0,
+                    id,
+                });
+            }
+            EntryClass::Regular => {
+                match rules.classify(&name, &rel) {
+                    FileVerdict::Secret { pattern } => {
+                        scan.skipped_secret.push(SkipRecord {
+                            path: rel,
+                            reason: format!("secret pattern: {pattern}"),
+                        });
+                        continue;
+                    }
+                    // Packed, because the operator asked for it — and recorded,
+                    // because this is the only way a file the secret rules
+                    // named gets in.
+                    FileVerdict::KeptOverSecret {
+                        keep_pattern,
+                        secret_pattern,
+                    } => scan.kept_over_secret.push(KeptOverSecret {
+                        path: rel.clone(),
+                        keep_pattern,
+                        secret_pattern,
+                    }),
+                    FileVerdict::Ordinary => {}
+                }
 
-        let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-        scan.entries.push(Entry {
-            rel,
-            abs,
-            kind: EntryKind::File,
-            size,
-        });
+                // One `lstat` serves the size and the identity. A file that has
+                // already vanished counts as empty here; the write step finds
+                // it gone and records that.
+                let meta = lstat(&entry)?;
+                let size = meta.as_ref().map_or(0, |m| m.len());
+                let id = meta.as_ref().and_then(FileId::of);
+                scan.entries.push(Entry {
+                    rel,
+                    abs,
+                    kind: EntryKind::File,
+                    size,
+                    id,
+                });
+            }
+        }
     }
 
     scan.worktrees = discover_worktrees(root)?;
@@ -518,6 +716,17 @@ fn discover_worktree_origin(root: &Path) -> Option<WorktreeOrigin> {
     })
 }
 
+/// Create a named pipe at `path`, for the tests of this crate that need one.
+#[cfg(all(test, unix))]
+pub(crate) fn make_fifo(path: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).expect("path has no NUL");
+    // SAFETY: `c_path` is a valid NUL-terminated string that outlives the call,
+    // and `mkfifo` only reads it.
+    let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+    assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -719,6 +928,31 @@ mod tests {
         let noise: Vec<&str> = scan.skipped_noise.iter().map(|s| s.path.as_str()).collect();
         assert_eq!(noise, vec![".DS_Store", "sub/.DS_Store"]);
         assert!(scan.skipped_noise[0].reason.contains(".DS_Store"));
+    }
+
+    /// A staging file left by an interrupted run is not packed, and is
+    /// recorded; look-alikes without the full shape are still packed.
+    #[test]
+    fn test_leftover_staging_file_is_skipped_but_recorded() {
+        let dir = TempDir::new().expect("tempdir");
+        let root = dir.path();
+        touch(&root.join(".proj.pack.ab12Cd.partial"));
+        touch(&root.join(".notes.partial"));
+        touch(&root.join("x.pack.partial"));
+        touch(&root.join("keep.txt"));
+
+        let scan = scan(root).expect("scan should succeed");
+
+        let packed = rels(&scan);
+        assert!(!packed.iter().any(|p| p.contains(".proj.pack.")));
+        assert!(packed.contains(&".notes.partial".to_string()));
+        assert!(packed.contains(&"x.pack.partial".to_string()));
+        assert_eq!(scan.skipped_noise.len(), 1);
+        assert_eq!(scan.skipped_noise[0].path, ".proj.pack.ab12Cd.partial");
+        assert_eq!(
+            scan.skipped_noise[0].reason,
+            "partial archive left by an interrupted pack"
+        );
     }
 
     /// Symlinks are recorded individually and packed as links.
@@ -1028,6 +1262,148 @@ mod tests {
         let file = dir.path().join("f.txt");
         touch(&file);
         assert!(matches!(scan(&file), Err(PackError::NotADirectory(_))));
+    }
+
+    // ------------------------------------------------------------------
+    // special files
+    // ------------------------------------------------------------------
+
+    fn class_of(path: &Path) -> EntryClass {
+        EntryClass::of(fs::symlink_metadata(path).expect("lstat").file_type())
+    }
+
+    /// Each kind of path is classified without following links.
+    #[cfg(unix)]
+    #[test]
+    fn test_entry_class_of_each_kind() {
+        let dir = TempDir::new().expect("tempdir");
+        let root = dir.path();
+        touch(&root.join("file"));
+        fs::create_dir(root.join("sub")).expect("mkdir");
+        std::os::unix::fs::symlink("sub", root.join("link")).expect("symlink");
+        make_fifo(&root.join("pipe"));
+        let _listener =
+            std::os::unix::net::UnixListener::bind(root.join("sock")).expect("bind socket");
+
+        assert_eq!(class_of(&root.join("file")), EntryClass::Regular);
+        assert_eq!(class_of(&root.join("sub")), EntryClass::Dir);
+        assert_eq!(
+            class_of(&root.join("link")),
+            EntryClass::Symlink,
+            "a link to a directory is a link, not a directory"
+        );
+        assert_eq!(
+            class_of(&root.join("pipe")),
+            EntryClass::Special(SpecialKind::Fifo)
+        );
+        assert_eq!(
+            class_of(&root.join("sock")),
+            EntryClass::Special(SpecialKind::Socket)
+        );
+    }
+
+    /// The mode-bit classification used after `fstatat` agrees with the
+    /// `FileType` one for every kind.
+    #[cfg(unix)]
+    #[test]
+    fn test_entry_class_of_mode_agrees_with_of() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = TempDir::new().expect("tempdir");
+        let root = dir.path();
+        touch(&root.join("file"));
+        fs::create_dir(root.join("sub")).expect("mkdir");
+        std::os::unix::fs::symlink("sub", root.join("link")).expect("symlink");
+        make_fifo(&root.join("pipe"));
+        let _listener =
+            std::os::unix::net::UnixListener::bind(root.join("sock")).expect("bind socket");
+
+        for name in ["file", "sub", "link", "pipe", "sock"] {
+            let meta = fs::symlink_metadata(root.join(name)).expect("lstat");
+            assert_eq!(
+                EntryClass::of_mode(meta.mode() as libc::mode_t),
+                EntryClass::of(meta.file_type()),
+                "{name}"
+            );
+        }
+    }
+
+    /// Sockets and fifos are recorded with their kind and are not entries to pack.
+    #[cfg(unix)]
+    #[test]
+    fn test_scan_records_special_files_and_skips_them() {
+        let dir = TempDir::new().expect("tempdir");
+        let root = dir.path();
+        touch(&root.join("a.txt"));
+        touch(&root.join("run/b.txt"));
+        make_fifo(&root.join("run/events"));
+        let _listener =
+            std::os::unix::net::UnixListener::bind(root.join("run/app.sock")).expect("bind socket");
+
+        let scan = scan(root).expect("scan should succeed");
+
+        assert_eq!(
+            scan.skipped_special,
+            vec![
+                SpecialRecord {
+                    path: "run/app.sock".to_string(),
+                    kind: SpecialKind::Socket,
+                },
+                SpecialRecord {
+                    path: "run/events".to_string(),
+                    kind: SpecialKind::Fifo,
+                },
+            ]
+        );
+        let packed = rels(&scan);
+        assert!(
+            !packed
+                .iter()
+                .any(|p| p == "run/events" || p == "run/app.sock")
+        );
+        assert!(packed.contains(&"run/b.txt".to_string()));
+    }
+
+    /// A special file is never run through the secret rules: it has no content
+    /// for them to be about, so a socket named like a credential is a socket.
+    #[cfg(unix)]
+    #[test]
+    fn test_scan_does_not_classify_special_files_as_secrets() {
+        let dir = TempDir::new().expect("tempdir");
+        let root = dir.path();
+        make_fifo(&root.join(".env"));
+
+        let scan = scan(root).expect("scan should succeed");
+
+        assert!(scan.skipped_secret.is_empty());
+        assert_eq!(scan.skipped_special.len(), 1);
+    }
+
+    /// Entries carry the device and inode the scan saw.
+    #[cfg(unix)]
+    #[test]
+    fn test_scan_entries_carry_identity() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = TempDir::new().expect("tempdir");
+        let root = dir.path();
+        touch(&root.join("f.txt"));
+        fs::create_dir(root.join("d")).expect("mkdir");
+        std::os::unix::fs::symlink("f.txt", root.join("l")).expect("symlink");
+
+        let scan = scan(root).expect("scan should succeed");
+
+        for entry in &scan.entries {
+            let meta = fs::symlink_metadata(&entry.abs).expect("lstat");
+            assert_eq!(
+                entry.id,
+                Some(FileId {
+                    dev: meta.dev(),
+                    ino: meta.ino()
+                }),
+                "{}",
+                entry.rel
+            );
+        }
+        assert_eq!(scan.entries.len(), 3);
     }
 
     // ------------------------------------------------------------------

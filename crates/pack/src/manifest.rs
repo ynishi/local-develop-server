@@ -28,6 +28,13 @@ pub const MANIFEST_NAME: &str = "pack.toml";
 /// of failing on a missing key. Version 1 archives are still readable here —
 /// their `[claude]` section is ignored, since nothing on it has a counterpart
 /// in this shape.
+///
+/// The integrity trailer and [`Manifest::digest`] did **not** bump it. Both are
+/// additive in a way a v0.24.1 reader already tolerates: its restore and
+/// inspect skip every tar entry outside `payload/`, so the trailer entry is
+/// invisible to it, and `Manifest` has no `deny_unknown_fields`, so the new
+/// key is ignored. Bumping the version would have made those readers refuse
+/// archives they can read perfectly well, for no gain.
 pub const PACK_FORMAT_VERSION: u32 = 2;
 
 /// Top-level manifest written to `pack.toml`.
@@ -47,7 +54,20 @@ pub struct Manifest {
     pub project_name: String,
     /// Version of the `lds` binary that produced the pack.
     pub lds_version: String,
-    /// Aggregate counts for the payload.
+    /// Which digest the archive's integrity trailer uses, if it has one.
+    ///
+    /// The manifest is written before the payload is read, so it cannot hold
+    /// the hashes itself; it announces that a trailer follows the payload and
+    /// says how to read it. An archive that names a digest and has no trailer
+    /// is therefore known to be cut short, which is something a manifest alone
+    /// could never reveal. Absent in archives written before trailers existed,
+    /// which read back as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<DigestAlgorithm>,
+    /// Aggregate counts for the payload, as the scan planned them.
+    ///
+    /// What was actually written is recorded in the trailer, because a file can
+    /// vanish between the scan and the write.
     pub stats: Stats,
     /// `no_link_report` globs that actually suppressed at least one link here.
     ///
@@ -77,6 +97,16 @@ pub struct Manifest {
     /// manifest cannot account for.
     #[serde(default)]
     pub skipped_noise: Vec<SkipRecord>,
+    /// Sockets, fifos and device nodes that were not packed, each with its kind.
+    ///
+    /// They are not content: a socket is the address of a running program, a
+    /// fifo or a device is a way to talk to one, and none holds bytes to carry.
+    /// They are never opened — opening a fifo blocks until someone writes to it
+    /// — and are listed so that a path in the source tree that is missing from
+    /// the payload is always accounted for. Absent in archives written before
+    /// this field existed, which read back as empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_special: Vec<SpecialRecord>,
     /// Symlinks recorded verbatim, one entry each — the complete list, so it
     /// can be redirected to a file and processed.
     ///
@@ -96,6 +126,59 @@ pub struct Manifest {
     /// this field existed, which read back as `None`.
     #[serde(default)]
     pub worktree_of: Option<WorktreeOrigin>,
+    /// Rules given for this one run (the command line), as opposed to the
+    /// operator's standing `[pack]` config.
+    ///
+    /// Written from the same value the scan was run with, so the rules that
+    /// were applied and the origin recorded here cannot diverge. Absent when
+    /// the run had none, and in archives written before this field existed.
+    #[serde(default, skip_serializing_if = "RuleSet::is_empty")]
+    pub command_line_rules: RuleSet,
+}
+
+/// The four rule lists, as recorded in the manifest.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleSet {
+    /// Extra secret globs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secret_globs: Vec<String>,
+    /// Extra cache directory globs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cache_dirs: Vec<String>,
+    /// Globs packed despite matching a secret or cache rule.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keep: Vec<String>,
+    /// Globs whose symlinks are left out of the link report.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub no_link_report: Vec<String>,
+}
+
+impl RuleSet {
+    /// Whether no list holds anything.
+    pub fn is_empty(&self) -> bool {
+        self.secret_globs.is_empty()
+            && self.cache_dirs.is_empty()
+            && self.keep.is_empty()
+            && self.no_link_report.is_empty()
+    }
+}
+
+/// The digest an archive's integrity trailer was computed with.
+///
+/// The set is open on the reading side: a later lds may write a different
+/// digest, and an older one meeting it must say "I cannot check this" rather
+/// than fail to parse the manifest — which would make `inspect` and `restore`
+/// refuse an archive they can handle. [`Self::Unknown`] catches every name this
+/// build does not recognize.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DigestAlgorithm {
+    /// SHA-256, hex-encoded in lowercase — the output `sha256sum` prints, so a
+    /// file can also be checked by hand.
+    Sha256,
+    /// A digest this build does not know.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Aggregate payload counts, filled in as the archive is written.
@@ -135,6 +218,54 @@ pub struct SkipRecord {
     pub path: String,
     /// Why it was skipped (matched pattern or rule name).
     pub reason: String,
+}
+
+/// What kind of file-system object a path that is neither a regular file, a
+/// directory nor a symlink turned out to be.
+///
+/// It is stored in the manifest and in the trailer, so it is a closed set with
+/// an explicit [`Self::Unknown`] for anything the platform cannot name — a new
+/// kind of object must not make an older record unreadable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpecialKind {
+    /// A unix domain socket.
+    Socket,
+    /// A named pipe.
+    Fifo,
+    /// A character device.
+    CharDevice,
+    /// A block device.
+    BlockDevice,
+    /// Something else, or a platform that cannot tell — and any kind written
+    /// by a newer build that this one has no name for.
+    #[serde(other)]
+    Unknown,
+}
+
+/// The kind in words, for a person reading a report.
+///
+/// This is prose, not the stored name: the stored name comes from the serde
+/// derive alone, and nothing parses this text back.
+impl std::fmt::Display for SpecialKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Socket => "socket",
+            Self::Fifo => "named pipe",
+            Self::CharDevice => "character device",
+            Self::BlockDevice => "block device",
+            Self::Unknown => "special file of an unrecognized kind",
+        })
+    }
+}
+
+/// A socket, fifo or device that was left out of the pack.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpecialRecord {
+    /// Path relative to the project root.
+    pub path: String,
+    /// What the path is.
+    pub kind: SpecialKind,
 }
 
 /// A cache directory that was dropped, and the size of what went with it.
@@ -255,6 +386,7 @@ mod tests {
             source_root: "/tmp/proj".to_string(),
             project_name: "proj".to_string(),
             lds_version: "0.13.3".to_string(),
+            digest: Some(DigestAlgorithm::Sha256),
             stats: Stats {
                 file_count: 3,
                 symlink_count: 1,
@@ -284,6 +416,16 @@ mod tests {
                 path: "sub/.DS_Store".to_string(),
                 reason: "os debris: .DS_Store".to_string(),
             }],
+            skipped_special: vec![
+                SpecialRecord {
+                    path: "run/app.sock".to_string(),
+                    kind: SpecialKind::Socket,
+                },
+                SpecialRecord {
+                    path: "run/events".to_string(),
+                    kind: SpecialKind::Fifo,
+                },
+            ],
             symlinks: vec![SymlinkRecord {
                 path: "link".to_string(),
                 target: "/elsewhere".to_string(),
@@ -296,7 +438,25 @@ mod tests {
                 included: true,
             }],
             worktree_of: None,
+            command_line_rules: RuleSet::default(),
         }
+    }
+
+    /// An empty `command_line_rules` is not written; a filled one round-trips.
+    #[test]
+    fn test_command_line_rules_round_trip_and_skip_when_empty() {
+        let mut m = sample();
+        assert!(
+            !m.to_toml()
+                .expect("serialize")
+                .contains("command_line_rules")
+        );
+        m.command_line_rules.secret_globs = vec!["*.vault".to_string()];
+        let text = m.to_toml().expect("serialize");
+        assert!(text.contains("[command_line_rules]"), "{text}");
+        assert!(!text.contains("cache_dirs"), "{text}");
+        let parsed = Manifest::from_toml(&text).expect("parse");
+        assert_eq!(parsed.command_line_rules.secret_globs, ["*.vault"]);
     }
 
     /// A manifest survives a serialize / parse round trip with every field intact.
@@ -316,9 +476,56 @@ mod tests {
         assert_eq!(parsed.skipped_cache[0].total_bytes, 4_200_000_000);
         assert_eq!(parsed.skipped_cache[0].secrets[0].path, "target/tmp/.npmrc");
         assert_eq!(parsed.skipped_noise[0].path, "sub/.DS_Store");
+        assert_eq!(parsed.skipped_special, original.skipped_special);
+        assert!(
+            text.contains("kind = \"socket\"") && text.contains("kind = \"fifo\""),
+            "special kinds are written as snake_case names: {text}"
+        );
         assert_eq!(parsed.skipped_secret.len(), 1);
         assert_eq!(parsed.symlinks[0].target, "/elsewhere");
         assert_eq!(parsed.worktrees[0].name, "wt");
+        assert_eq!(parsed.digest, Some(DigestAlgorithm::Sha256));
+        assert!(
+            text.contains("digest = \"sha256\""),
+            "the digest is written as a lowercase name"
+        );
+    }
+
+    const MINIMAL: &str = r#"
+format_version = 2
+created_at = "2026-08-10T00:00:00Z"
+source_root = "/tmp/proj"
+project_name = "proj"
+lds_version = "0.24.1"
+"#;
+
+    const MINIMAL_STATS: &str = r#"
+[stats]
+file_count = 0
+symlink_count = 0
+total_bytes = 0
+"#;
+
+    /// A manifest written before digests existed has none, and writes none back.
+    #[test]
+    fn test_manifest_without_digest_parses_as_none() {
+        let parsed = Manifest::from_toml(&format!("{MINIMAL}{MINIMAL_STATS}"))
+            .expect("a manifest without a digest should parse");
+        assert_eq!(parsed.digest, None);
+        let text = parsed.to_toml().expect("serialize");
+        assert!(
+            !text.contains("digest"),
+            "an absent digest must not appear in the output: {text}"
+        );
+    }
+
+    /// A digest name from a later lds parses, as `Unknown`, instead of making
+    /// the whole manifest unreadable.
+    #[test]
+    fn test_manifest_with_unrecognized_digest_parses_as_unknown() {
+        let parsed = Manifest::from_toml(&format!("digest = \"blake3\"\n{MINIMAL}{MINIMAL_STATS}"))
+            .expect("an unrecognized digest should still parse");
+        assert_eq!(parsed.digest, Some(DigestAlgorithm::Unknown));
     }
 
     /// Optional list sections may be absent entirely; they default to empty.
@@ -340,6 +547,14 @@ total_bytes = 0
         assert!(parsed.skipped_cache.is_empty());
         assert!(parsed.skipped_noise.is_empty());
         assert!(parsed.skipped_secret.is_empty());
+        assert!(
+            parsed.skipped_special.is_empty(),
+            "an archive from before special files were recorded has none"
+        );
+        assert!(
+            !parsed.to_toml().expect("serialize").contains("special"),
+            "an empty list is not written"
+        );
         assert!(parsed.symlinks.is_empty());
         assert!(parsed.worktrees.is_empty());
         assert!(
