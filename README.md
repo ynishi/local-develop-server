@@ -117,6 +117,10 @@ lds pack restore p.pack --into ~/proj --dry-run # predict the restore
 lds pack restore p.pack --into ~/proj --force   # restore over a working copy
 ```
 
+`create` writes the archive beside the output path and renames it into place
+when it is complete, so a failed run leaves nothing there — and an archive
+already at that path stays as it was.
+
 `create --dry-run` reports what would travel; `restore --dry-run` reports what
 would happen at the destination — which files get replaced, which survive, which
 symlinks land dangling, which worktree pointers get rewritten.

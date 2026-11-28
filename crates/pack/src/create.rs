@@ -112,29 +112,42 @@ pub fn create(opts: &CreateOptions) -> Result<CreateReport, PackError> {
         });
     }
 
-    if let Some(parent) = opts.out.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
+    let out_dir = match opts.out.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    std::fs::create_dir_all(&out_dir)?;
+
+    // The archive is written beside its destination under another name and
+    // renamed into place only once it is complete. A failure part way through
+    // would otherwise leave a file at the output path whose head — the
+    // manifest, the one part `inspect` reads — is intact, so it would pass for
+    // a good archive; and an archive that was already there would have been
+    // truncated before the first new byte was written. Rename within one
+    // directory is atomic, so the output path holds either the old archive or
+    // the complete new one, never something in between.
+    let staging = staging_file(&out_dir, &opts.out)?;
+    if let Err(e) = write_archive(
+        staging.as_file(),
+        opts.compression_level,
+        &manifest_toml,
+        &scanned,
+    ) {
+        discard(staging);
+        return Err(e);
     }
-
-    let file = File::create(&opts.out)?;
-    let encoder = zstd::stream::Encoder::new(file, opts.compression_level)?;
-    let mut builder = tar::Builder::new(encoder);
-    // Symlinks are stored as links. Following them would pull whole unrelated
-    // trees into the archive along with whatever they happen to contain.
-    builder.follow_symlinks(false);
-
-    write_manifest_entry(&mut builder, &manifest_toml)?;
-    for entry in &scanned.entries {
-        write_entry(&mut builder, entry)?;
-    }
-
-    let encoder = builder.into_inner()?;
-    let mut file = encoder.finish()?;
-    file.flush()?;
-
-    let compressed_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let compressed_bytes = match staging.as_file().metadata() {
+        Ok(meta) => meta.len(),
+        Err(e) => {
+            discard(staging);
+            return Err(e.into());
+        }
+    };
+    // On failure the error hands the staging file back, and dropping it there
+    // removes it; nothing has reached the output path.
+    staging
+        .persist(&opts.out)
+        .map_err(|e| PackError::Io(e.error))?;
 
     Ok(CreateReport {
         manifest,
@@ -142,6 +155,68 @@ pub fn create(opts: &CreateOptions) -> Result<CreateReport, PackError> {
         compressed_bytes,
         dry_run: false,
     })
+}
+
+/// Open the file the archive is written to before it is renamed into place.
+///
+/// It sits in the destination's own directory, because only a rename within
+/// one filesystem is atomic. The name is hidden and ends in `.partial`, so a
+/// file left behind by a killed process is recognizable for what it is.
+fn staging_file(dir: &Path, out: &Path) -> Result<tempfile::NamedTempFile, PackError> {
+    let name = out
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "pack".to_string());
+    let prefix = format!(".{name}.");
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(&prefix).suffix(".partial");
+    // A temporary file is owner-only by default. The archive used to be made
+    // with `File::create`, which leaves the mode to the umask; asking for the
+    // same 0o666 keeps it that way, since the umask still applies.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+    }
+    Ok(builder.tempfile_in(dir)?)
+}
+
+/// Remove a staging file after a failed run.
+///
+/// The error that stopped the run is the one the caller needs; failing to
+/// remove the leftover is reported beside it rather than in its place.
+fn discard(staging: tempfile::NamedTempFile) {
+    let path = staging.path().to_path_buf();
+    if let Err(e) = staging.close() {
+        tracing::warn!("could not remove partial archive {}: {e}", path.display());
+    }
+}
+
+/// Write the manifest and the payload into `file`, and flush it to disk.
+fn write_archive(
+    file: &File,
+    compression_level: i32,
+    manifest_toml: &str,
+    scanned: &Scan,
+) -> Result<(), PackError> {
+    let encoder = zstd::stream::Encoder::new(file, compression_level)?;
+    let mut builder = tar::Builder::new(encoder);
+    // Symlinks are stored as links. Following them would pull whole unrelated
+    // trees into the archive along with whatever they happen to contain.
+    builder.follow_symlinks(false);
+
+    write_manifest_entry(&mut builder, manifest_toml)?;
+    for entry in &scanned.entries {
+        write_entry(&mut builder, entry)?;
+    }
+
+    let encoder = builder.into_inner()?;
+    let mut file = encoder.finish()?;
+    file.flush()?;
+    // The rename that follows makes the archive visible; the bytes have to be
+    // on disk first, or a crash right after could expose an empty file.
+    file.sync_all()?;
+    Ok(())
 }
 
 /// Assemble the manifest from a completed scan.
@@ -457,6 +532,122 @@ mod tests {
 
         let payload = crate::inspect::list_payload_paths(&out).expect("list");
         assert!(payload.iter().any(|p| p == "dist/hand-written.js"));
+    }
+
+    /// A project with one file `create` cannot read, so the run fails after
+    /// the archive has been started. Returns `None` when the process can read
+    /// the file anyway (running as root), where the failure cannot be staged.
+    #[cfg(unix)]
+    fn project_that_fails_midway(root: &Path) -> Option<PathBuf> {
+        use std::os::unix::fs::PermissionsExt;
+        touch(&root.join("a.txt"), "readable");
+        let locked = root.join("b.txt");
+        touch(&locked, "unreadable");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("chmod");
+        if File::open(&locked).is_ok() {
+            return None;
+        }
+        Some(locked)
+    }
+
+    /// Paths in `dir` other than `keep`, to catch a partial file left beside
+    /// the output under another name.
+    #[cfg(unix)]
+    fn others_in(dir: &Path, keep: &Path) -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .expect("read_dir")
+            .map(|e| e.expect("entry").path())
+            .filter(|p| p != keep)
+            .collect()
+    }
+
+    /// A failed `create` leaves nothing at the output path — a partial archive
+    /// there would read as a good one to anything that only checks the head.
+    #[cfg(unix)]
+    #[test]
+    fn test_failed_create_leaves_no_partial_archive() {
+        let dir = TempDir::new().expect("tempdir");
+        let root = dir.path().join("proj");
+        fs::create_dir_all(&root).expect("mkdir");
+        let Some(_locked) = project_that_fails_midway(&root) else {
+            return;
+        };
+        let out_dir = dir.path().join("out");
+        let out = out_dir.join("proj.pack");
+
+        let result = create(&CreateOptions::new(&root, &out, "0.13.3"));
+
+        assert!(result.is_err(), "an unreadable file must fail the run");
+        assert!(!out.exists(), "nothing may appear at the output path");
+        assert!(
+            others_in(&out_dir, &out).is_empty(),
+            "no partial file may be left beside it either"
+        );
+    }
+
+    /// A failed `create` over an existing archive leaves that archive as it was.
+    #[cfg(unix)]
+    #[test]
+    fn test_failed_create_keeps_the_previous_archive() {
+        let dir = TempDir::new().expect("tempdir");
+        let root = dir.path().join("proj");
+        fs::create_dir_all(&root).expect("mkdir");
+        let Some(_locked) = project_that_fails_midway(&root) else {
+            return;
+        };
+        let out = dir.path().join("proj.pack");
+        fs::write(&out, b"previous archive").expect("write");
+
+        let result = create(&CreateOptions::new(&root, &out, "0.13.3"));
+
+        assert!(result.is_err());
+        assert_eq!(
+            fs::read(&out).expect("read"),
+            b"previous archive",
+            "the archive that was there must survive a failed run"
+        );
+        assert!(
+            others_in(dir.path(), &out).iter().all(|p| p == &root),
+            "no partial file may be left beside it"
+        );
+    }
+
+    /// A successful `create` over an existing archive replaces it.
+    #[test]
+    fn test_create_replaces_an_existing_archive() {
+        let dir = TempDir::new().expect("tempdir");
+        let root = dir.path().join("proj");
+        fs::create_dir_all(&root).expect("mkdir");
+        touch(&root.join("a.txt"), "a");
+        let out = dir.path().join("proj.pack");
+        fs::write(&out, b"previous archive").expect("write");
+
+        create(&CreateOptions::new(&root, &out, "0.13.3")).expect("create");
+
+        assert_eq!(
+            inspect::inspect(&out).expect("inspect").project_name,
+            "proj"
+        );
+    }
+
+    /// The archive gets the mode a plain `File::create` would give it, not the
+    /// owner-only mode of a temporary file.
+    #[cfg(unix)]
+    #[test]
+    fn test_archive_mode_follows_the_umask() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().expect("tempdir");
+        let root = dir.path().join("proj");
+        fs::create_dir_all(&root).expect("mkdir");
+        touch(&root.join("a.txt"), "a");
+        let plain = dir.path().join("plain");
+        File::create(&plain).expect("create");
+        let out = dir.path().join("proj.pack");
+
+        create(&CreateOptions::new(&root, &out, "0.13.3")).expect("create");
+
+        let mode = |p: &Path| fs::metadata(p).expect("stat").permissions().mode() & 0o777;
+        assert_eq!(mode(&out), mode(&plain));
     }
 
     /// Packing a path that is not a directory is an error.

@@ -14,6 +14,12 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `pack create` writes the archive beside the output path and renames it into
+  place only when the run succeeds. A failed run used to leave a partial
+  archive at the output path, whose intact manifest made `inspect` report it
+  as fine, and truncated any archive already there; now the output path holds
+  either the previous archive or the complete new one (#4).
+
 ### Security
 
 ## [0.24.1] - 2026-10-17

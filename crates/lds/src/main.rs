@@ -3194,6 +3194,14 @@ including a hand-written one, `frontend/dist` drops the build output you meant.
 
 Both lists are extensible via `[pack]` in `~/.config/lds/config.toml`.
 
+## Writing the archive
+
+`pack_create` writes beside `out` under a hidden `.partial` name and renames the
+file into place only once it is complete and on disk. A failed run leaves
+nothing at `out`, and an archive that was already there is left as it was —
+the output path never holds a half-written archive whose intact manifest would
+let it pass for a good one.
+
 ## Restoring
 
 `force` means **overwrite, not wipe**: entries in the pack replace their
