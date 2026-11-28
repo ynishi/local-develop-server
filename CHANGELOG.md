@@ -36,6 +36,16 @@ All notable changes to this project will be documented in this file.
   left the two disagreeing and every following entry unreadable; the body is
   now exactly the size in the header — zero-filled if the file got shorter, cut
   if it got longer (#4).
+- `pack create` no longer aborts on a socket, fifo or device in the project
+  root. They were opened as if they were files, which failed on a socket and
+  blocked forever on a fifo, so a directory holding a running program's state
+  could not be packed at all. They are never opened now; each is recorded in the
+  manifest's `skipped_special` with its kind and shown by `create` and
+  `inspect`. Files are also opened without following links, one directory at a
+  time from the project root, so a file or directory swapped for a link while
+  the pack runs cannot pull in anything from outside the root; a path that
+  vanished or changed into something else is listed in `dropped_during_pack`
+  (#4).
 
 ### Security
 

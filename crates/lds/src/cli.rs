@@ -255,11 +255,13 @@ fn cmd_pack_create(
             root.display(),
             report.out_path.display()
         );
+        // What went in, not the scan's plan: a path dropped while packing is
+        // in the manifest's stats but not in the archive.
         println!(
             "  {} files, {} symlinks, {} -> {}",
-            m.stats.file_count,
-            m.stats.symlink_count,
-            human_bytes(m.stats.total_bytes),
+            report.written.file_count,
+            report.written.symlink_count,
+            human_bytes(report.written.total_bytes),
             human_bytes(report.compressed_bytes)
         );
     }
@@ -269,6 +271,13 @@ fn cmd_pack_create(
     }
 
     print_manifest_notes(m);
+
+    if !report.dropped_during_pack.is_empty() {
+        println!("\nnot packed — changed before it could be read:");
+        for d in &report.dropped_during_pack {
+            println!("  {}  ({})", d.path, d.cause.describe());
+        }
+    }
     Ok(())
 }
 
@@ -455,6 +464,13 @@ fn print_manifest_notes(m: &Manifest) {
         println!("\nnot packed — OS debris ({}):", m.skipped_noise.len());
         for s in &m.skipped_noise {
             println!("  {}", s.path);
+        }
+    }
+
+    if !m.skipped_special.is_empty() {
+        println!("\nnot packed — special files (sockets, fifos, devices):");
+        for s in &m.skipped_special {
+            println!("  {}  ({})", s.path, s.kind);
         }
     }
 

@@ -219,6 +219,7 @@ mod tests {
                 skipped_cache: Vec::new(),
                 skipped_secret: Vec::new(),
                 skipped_noise: Vec::new(),
+                skipped_special: Vec::new(),
                 symlinks: Vec::new(),
                 worktrees: Vec::new(),
                 worktree_of: None,

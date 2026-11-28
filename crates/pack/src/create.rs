@@ -16,8 +16,8 @@ use sha2::{Digest, Sha256};
 use crate::error::PackError;
 use crate::manifest::{DigestAlgorithm, MANIFEST_NAME, Manifest, PACK_FORMAT_VERSION, Stats};
 use crate::rules::PackRules;
-use crate::scan::{self, Entry, EntryKind, Scan};
-use crate::trailer::{self, TRAILER_NAME, Trailer, TrailerEntry};
+use crate::scan::{self, Entry, EntryClass, EntryKind, Scan};
+use crate::trailer::{self, DropCause, DroppedRecord, TRAILER_NAME, Trailer, TrailerEntry};
 
 /// Directory prefix under which payload entries are stored inside the archive.
 ///
@@ -78,6 +78,19 @@ pub struct CreateReport {
     pub compressed_bytes: u64,
     /// Whether this was a dry run, in which case nothing was written.
     pub dry_run: bool,
+    /// Paths the scan listed for the payload that the write found changed into
+    /// something it would not pack, or gone — each with what it found.
+    ///
+    /// The manifest cannot hold these: it is written first, from the scan, and
+    /// this is only learned while the payload is being written. The archive's
+    /// trailer carries the same list. Empty on a dry run, which reads nothing.
+    pub dropped_during_pack: Vec<DroppedRecord>,
+    /// What actually went into the payload, as recorded in the trailer.
+    ///
+    /// The manifest's own `stats` are the scan's plan; they count every path in
+    /// [`Self::dropped_during_pack`] too. On a dry run, which writes nothing,
+    /// this is the plan.
+    pub written: Stats,
 }
 
 /// Pack a project root into a single archive.
@@ -100,20 +113,38 @@ pub struct CreateReport {
 pub fn create(opts: &CreateOptions) -> Result<CreateReport, PackError> {
     let root = canonical_or_self(&opts.root);
     let scanned = scan::scan_with(&root, &opts.rules)?;
+    create_from_scan(opts, &root, &scanned)
+}
 
-    let manifest = build_manifest(&root, &scanned, &opts.lds_version);
+/// Everything [`create`] does after the scan.
+///
+/// A separate function so that a test can change the tree between the scan and
+/// the write — the window in which the write has to defend itself.
+fn create_from_scan(
+    opts: &CreateOptions,
+    root: &Path,
+    scanned: &Scan,
+) -> Result<CreateReport, PackError> {
+    let manifest = build_manifest(root, scanned, &opts.lds_version);
     let manifest_toml = manifest.to_toml()?;
 
     if opts.dry_run {
         // Everything the caller needs to decide is in the manifest; stop
         // before the first byte is written.
+        let written = manifest.stats.clone();
         return Ok(CreateReport {
             manifest,
             out_path: opts.out.clone(),
             compressed_bytes: 0,
             dry_run: true,
+            dropped_during_pack: Vec::new(),
+            written,
         });
     }
+
+    // One handle on the root for the whole run: every entry is opened relative
+    // to it, so what is read can only be something under the root.
+    let root_dir = RootDir::open(root)?;
 
     let out_dir = match opts.out.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
@@ -130,15 +161,19 @@ pub fn create(opts: &CreateOptions) -> Result<CreateReport, PackError> {
     // directory is atomic, so the output path holds either the old archive or
     // the complete new one, never something in between.
     let staging = staging_file(&out_dir, &opts.out)?;
-    if let Err(e) = write_archive(
+    let (written, dropped_during_pack) = match write_archive(
         staging.as_file(),
         opts.compression_level,
         &manifest_toml,
-        &scanned,
+        scanned,
+        &root_dir,
     ) {
-        discard(staging);
-        return Err(e);
-    }
+        Ok(result) => result,
+        Err(e) => {
+            discard(staging);
+            return Err(e);
+        }
+    };
     let compressed_bytes = match staging.as_file().metadata() {
         Ok(meta) => meta.len(),
         Err(e) => {
@@ -157,6 +192,8 @@ pub fn create(opts: &CreateOptions) -> Result<CreateReport, PackError> {
         out_path: opts.out.clone(),
         compressed_bytes,
         dry_run: false,
+        dropped_during_pack,
+        written,
     })
 }
 
@@ -197,12 +234,16 @@ fn discard(staging: tempfile::NamedTempFile) {
 
 /// Write the manifest, the payload and the integrity trailer into `file`, and
 /// flush it to disk.
+///
+/// Returns what was written (see [`CreateReport::written`]) and the paths that
+/// were in the scan but not written (see [`CreateReport::dropped_during_pack`]).
 fn write_archive(
     file: &File,
     compression_level: i32,
     manifest_toml: &str,
     scanned: &Scan,
-) -> Result<(), PackError> {
+    root: &RootDir,
+) -> Result<(Stats, Vec<DroppedRecord>), PackError> {
     let mut encoder = zstd::stream::Encoder::new(file, compression_level)?;
     // The frame's own content checksum. It costs four bytes, any standard zstd
     // reader (including the one in v0.24.1) accepts it, and it lets the
@@ -217,14 +258,15 @@ fn write_archive(
     write_manifest_entry(&mut builder, manifest_toml)?;
     let mut written = Written::default();
     for entry in &scanned.entries {
-        write_entry(&mut builder, entry, &mut written)?;
+        write_entry(&mut builder, root, entry, &mut written)?;
     }
     // Last, so its presence says the payload before it is all there. The
     // manifest's hash is taken from the very text that was written above.
     let trailer = Trailer {
         manifest_sha256: trailer::sha256_hex(manifest_toml.as_bytes()),
         entries: written.entries,
-        written: written.stats,
+        written: written.stats.clone(),
+        dropped_during_pack: written.dropped.clone(),
     };
     write_trailer_entry(&mut builder, &trailer.to_toml()?)?;
 
@@ -234,7 +276,7 @@ fn write_archive(
     // The rename that follows makes the archive visible; the bytes have to be
     // on disk first, or a crash right after could expose an empty file.
     file.sync_all()?;
-    Ok(())
+    Ok((written.stats, written.dropped))
 }
 
 /// Assemble the manifest from a completed scan.
@@ -259,6 +301,7 @@ fn build_manifest(root: &Path, scanned: &Scan, lds_version: &str) -> Manifest {
         no_link_report_applied: scanned.no_link_report_applied.clone(),
         kept_over_secret: scanned.kept_over_secret.clone(),
         skipped_noise: scanned.skipped_noise.clone(),
+        skipped_special: scanned.skipped_special.clone(),
         skipped_cache: scanned.skipped_cache.clone(),
         skipped_secret: scanned.skipped_secret.clone(),
         symlinks: scanned.symlinks.clone(),
@@ -311,16 +354,40 @@ struct Written {
     entries: Vec<TrailerEntry>,
     /// Counts of what actually went into the archive.
     stats: Stats,
+    /// Entries the scan listed that were not written, with what was found.
+    dropped: Vec<DroppedRecord>,
+}
+
+impl Written {
+    /// Record that `entry` is not going into the archive, and why.
+    ///
+    /// The path is absent from [`Self::entries`] on purpose — the trailer
+    /// describes the archive, not the scan — so this list is where its absence
+    /// is explained.
+    fn drop_entry(&mut self, entry: &Entry, cause: DropCause) {
+        tracing::debug!("not packed, {}: {}", cause.describe(), entry.rel);
+        self.dropped.push(DroppedRecord {
+            path: entry.rel.clone(),
+            cause,
+        });
+    }
 }
 
 /// Write one scanned entry into the archive under the payload prefix, and
 /// record it in `written`.
 ///
-/// Only an entry that was really written is recorded: a file that vanished
-/// before it could be opened is skipped here and is therefore absent from the
-/// trailer too, so the trailer describes the archive and not the scan.
+/// Only an entry that was really written is recorded in the trailer's entries.
+/// One that is no longer what the scan saw — gone, or turned into a different
+/// kind of thing, or behind a directory that was replaced — is skipped here and
+/// recorded as dropped instead, so every path the scan listed is either in the
+/// archive or explained.
+///
+/// Every entry is reached through [`RootDir`], never through `entry.abs` as a
+/// path: a path is looked up afresh at each use, and by the time it is used a
+/// component of it can have been swapped for a symlink to somewhere else.
 fn write_entry<W: Write>(
     builder: &mut tar::Builder<W>,
+    root: &RootDir,
     entry: &Entry,
     written: &mut Written,
 ) -> Result<(), PackError> {
@@ -328,29 +395,40 @@ fn write_entry<W: Write>(
 
     match entry.kind {
         EntryKind::Dir => {
-            builder.append_dir(&archive_path, &entry.abs)?;
+            let meta = match open_dir(root, entry)? {
+                Observed::Seen(meta) => meta,
+                Observed::Dropped(cause) => {
+                    written.drop_entry(entry, cause);
+                    return Ok(());
+                }
+            };
+            // What `append_dir` does, with the metadata taken from the
+            // directory that was opened instead of from a path looked up again.
+            let mut header = tar::Header::new_gnu();
+            header.set_metadata(&meta);
+            header.set_entry_type(tar::EntryType::Directory);
+            builder.append_data(&mut header, &archive_path, io::empty())?;
             written.entries.push(TrailerEntry::Dir {
                 path: entry.rel.clone(),
             });
         }
         EntryKind::File => {
             // A file can vanish between the scan and the write (a build running
-            // in parallel, an editor swapping a temp file). Skip it rather than
-            // abandoning the whole pack.
-            let file = match File::open(&entry.abs) {
-                Ok(f) => f,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    tracing::warn!("file vanished during pack, skipping: {}", entry.rel);
+            // in parallel, an editor swapping a temp file), or be replaced by a
+            // fifo or a link. Record it and go on rather than abandoning the
+            // whole pack.
+            let (file, meta) = match open_regular(root, entry)? {
+                OpenOutcome::Opened(file, meta) => (file, meta),
+                OpenOutcome::Dropped(cause) => {
+                    written.drop_entry(entry, cause);
                     return Ok(());
                 }
-                Err(e) => return Err(PackError::Io(e)),
             };
             // `append_file` would take the size from here and then copy until
             // the file ended, so a file that shrank or grew in between made the
             // header and the body disagree and corrupted every entry after it.
             // The size is fixed once, from the open file, and the reader below
             // delivers exactly that many bytes whatever the file does next.
-            let meta = file.metadata()?;
             let mut header = tar::Header::new_gnu();
             // `Complete` is the mode `append_file` uses.
             header.set_metadata(&meta);
@@ -379,7 +457,13 @@ fn write_entry<W: Write>(
             });
         }
         EntryKind::Symlink => {
-            let target = std::fs::read_link(&entry.abs)?;
+            let target = match read_link(root, entry)? {
+                Observed::Seen(target) => target,
+                Observed::Dropped(cause) => {
+                    written.drop_entry(entry, cause);
+                    return Ok(());
+                }
+            };
             let mut header = tar::Header::new_gnu();
             header.set_size(0);
             header.set_mode(0o777);
@@ -395,6 +479,516 @@ fn write_entry<W: Write>(
     }
 
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Reading entries without being led astray
+//
+// The scan and the write look at a live file system at two different moments.
+// Between them a regular file can become a fifo (opening it blocks until
+// someone writes to it), a symlink (opening it reads whatever it points at,
+// which may be outside the project), or a directory; and a directory on the way
+// to it can be replaced by a symlink to somewhere else entirely. None of that
+// is allowed to stall the run or to carry foreign content into the archive.
+// ---------------------------------------------------------------------------
+
+/// What opening a regular file for packing found.
+enum OpenOutcome {
+    /// A regular file, open for reading, with its `fstat` taken from the open
+    /// descriptor — so the size and mode are those of what will be read.
+    Opened(File, std::fs::Metadata),
+    /// Not a file that can be packed any more; the cause is recorded.
+    Dropped(DropCause),
+}
+
+/// What looking at a directory or a symlink found.
+enum Observed<T> {
+    /// The thing the scan listed, still there.
+    Seen(T),
+    /// Not that any more; the cause is recorded.
+    Dropped(DropCause),
+}
+
+/// The cause to record for a path that is `class` where something else was
+/// expected.
+fn became(class: EntryClass) -> DropCause {
+    match class {
+        EntryClass::Regular => DropCause::BecameFile,
+        EntryClass::Dir => DropCause::BecameDir,
+        EntryClass::Symlink => DropCause::BecameSymlink,
+        EntryClass::Special(kind) => DropCause::BecameSpecial { kind },
+    }
+}
+
+/// The project root, held open for the whole run.
+///
+/// Entries are opened relative to this descriptor one path component at a
+/// time, never by a path that the system would resolve in one go. That is what
+/// makes it structurally impossible to open something outside the root: each
+/// step refuses to follow a symlink, so a replaced directory is found out at the
+/// step where it was replaced instead of being walked through.
+#[cfg(unix)]
+struct RootDir {
+    dir: std::os::fd::OwnedFd,
+    /// The path the descriptor was opened from; entries are named below it.
+    path: PathBuf,
+}
+
+#[cfg(unix)]
+impl RootDir {
+    /// Open the root directory.
+    fn open(path: &Path) -> io::Result<Self> {
+        use std::os::unix::fs::OpenOptionsExt;
+        // std opens with `O_CLOEXEC`, so the descriptor does not leak into
+        // anything this process starts.
+        let dir = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY)
+            .open(path)?;
+        Ok(Self {
+            dir: dir.into(),
+            path: path.to_path_buf(),
+        })
+    }
+
+    /// The components of `entry` below the root, as the file system has them.
+    ///
+    /// They come from the entry's absolute path rather than from its `rel`,
+    /// which is lossy for names that are not valid UTF-8: such a file must be
+    /// opened under its real name, not under the name a report prints.
+    fn components<'e>(&self, entry: &'e Entry) -> io::Result<Vec<&'e std::ffi::OsStr>> {
+        let below = entry.abs.strip_prefix(&self.path).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} is not below the project root", entry.abs.display()),
+            )
+        })?;
+        let parts: Vec<_> = below.components().map(|c| c.as_os_str()).collect();
+        if parts.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "an entry cannot be the project root itself",
+            ));
+        }
+        Ok(parts)
+    }
+}
+
+/// Thin, checked wrappers over the `*at` system calls.
+///
+/// Everything `unsafe` in this file is here, and each block says why it holds.
+#[cfg(unix)]
+mod sys {
+    use std::ffi::{CStr, CString, OsStr, OsString};
+    use std::io;
+    use std::mem::MaybeUninit;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    use std::path::PathBuf;
+
+    use crate::scan::EntryClass;
+
+    /// A component name as a C string. A NUL inside a name cannot be passed to
+    /// the kernel, and no real file has one.
+    pub(super) fn cstring(name: &OsStr) -> io::Result<CString> {
+        CString::new(name.as_bytes()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a file name contains a NUL byte",
+            )
+        })
+    }
+
+    /// `openat(2)`, retried when interrupted.
+    pub(super) fn openat(dirfd: RawFd, name: &CStr, flags: libc::c_int) -> io::Result<OwnedFd> {
+        loop {
+            // SAFETY: `name` is a NUL-terminated string that lives across the
+            // call, `dirfd` is a descriptor the caller keeps open, and
+            // `O_CREAT` is never passed, so the variadic mode argument that
+            // `openat` would then read is not needed.
+            let fd = unsafe { libc::openat(dirfd, name.as_ptr(), flags) };
+            if fd >= 0 {
+                // SAFETY: `openat` just returned this descriptor and nothing
+                // else owns it, so `OwnedFd` is its only owner.
+                return Ok(unsafe { OwnedFd::from_raw_fd(fd) });
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+    }
+
+    /// What `name` is inside `dirfd`, without following it if it is a link.
+    pub(super) fn class_at(dirfd: RawFd, name: &CStr) -> io::Result<EntryClass> {
+        loop {
+            let mut st = MaybeUninit::<libc::stat>::uninit();
+            // SAFETY: `name` is a NUL-terminated string that lives across the
+            // call, `dirfd` is a descriptor the caller keeps open, and `st`
+            // points to writable storage the size of a `stat`.
+            let rc = unsafe {
+                libc::fstatat(
+                    dirfd,
+                    name.as_ptr(),
+                    st.as_mut_ptr(),
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            };
+            if rc == 0 {
+                // SAFETY: a zero return means the kernel filled in `st`.
+                let st = unsafe { st.assume_init() };
+                return Ok(EntryClass::of_mode(st.st_mode));
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+    }
+
+    /// `readlinkat(2)`, growing the buffer until the whole target fits.
+    pub(super) fn readlinkat(dirfd: RawFd, name: &CStr) -> io::Result<PathBuf> {
+        let mut buf = vec![0u8; 256];
+        loop {
+            // SAFETY: `name` is a NUL-terminated string that lives across the
+            // call, `dirfd` is a descriptor the caller keeps open, and `buf`
+            // is writable for `buf.len()` bytes, which is the length passed.
+            let n = unsafe {
+                libc::readlinkat(
+                    dirfd,
+                    name.as_ptr(),
+                    buf.as_mut_ptr().cast::<libc::c_char>(),
+                    buf.len(),
+                )
+            };
+            let Ok(n) = usize::try_from(n) else {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            };
+            // A result that fills the buffer may have been cut off.
+            if n < buf.len() {
+                buf.truncate(n);
+                return Ok(PathBuf::from(OsString::from_vec(buf)));
+            }
+            buf.resize(buf.len() * 2, 0);
+        }
+    }
+
+    /// Clear `O_NONBLOCK` on an open descriptor.
+    ///
+    /// The flag is only there so that opening could not block; reading a
+    /// regular file is not meant to run in non-blocking mode.
+    pub(super) fn clear_nonblocking(fd: &impl AsRawFd) -> io::Result<()> {
+        let raw = fd.as_raw_fd();
+        // SAFETY: `raw` is a descriptor `fd` keeps open for the whole call, and
+        // `F_GETFL` takes no further argument.
+        let flags = unsafe { libc::fcntl(raw, libc::F_GETFL) };
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: as above; `F_SETFL` takes the new flags as an `int`.
+        let rc = unsafe { libc::fcntl(raw, libc::F_SETFL, flags & !libc::O_NONBLOCK) };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+/// The directory that holds an entry, opened step by step from the root.
+#[cfg(unix)]
+struct Located<'r> {
+    root: &'r RootDir,
+    /// The entry's parent directory, or `None` when that is the root itself.
+    parent: Option<std::os::fd::OwnedFd>,
+    /// The entry's own name inside that directory.
+    name: std::ffi::CString,
+}
+
+#[cfg(unix)]
+impl Located<'_> {
+    fn dirfd(&self) -> std::os::fd::RawFd {
+        use std::os::fd::AsRawFd;
+        self.parent
+            .as_ref()
+            .map_or_else(|| self.root.dir.as_raw_fd(), AsRawFd::as_raw_fd)
+    }
+}
+
+#[cfg(unix)]
+enum Locate<'r> {
+    Found(Located<'r>),
+    Dropped(DropCause),
+}
+
+/// Walk from the root to the directory that holds `entry`.
+///
+/// One component at a time, each opened with `O_NOFOLLOW | O_DIRECTORY` against
+/// the directory before it, and each intermediate descriptor closed as soon as
+/// the next is open. Nothing is cached: a directory that was fine for the
+/// previous entry may have been replaced since. The cost is a handful of
+/// `openat` calls per entry, which is small beside compressing its content.
+///
+/// A component that is a symlink (or anything but a directory) ends the walk
+/// with [`DropCause::AncestorNotADirectory`] naming it, and one that is gone
+/// with [`DropCause::Vanished`]. Anything else — permissions, I/O — is an error
+/// that stops the run, as reading a file that cannot be read always has.
+#[cfg(unix)]
+fn locate<'r>(root: &'r RootDir, entry: &Entry) -> io::Result<Locate<'r>> {
+    use std::os::fd::AsRawFd;
+
+    let parts = root.components(entry)?;
+    let Some((leaf, ancestors)) = parts.split_last() else {
+        unreachable!("`components` never returns an empty list");
+    };
+
+    let mut current: Option<std::os::fd::OwnedFd> = None;
+    for (i, part) in ancestors.iter().enumerate() {
+        let dirfd = current
+            .as_ref()
+            .map_or_else(|| root.dir.as_raw_fd(), AsRawFd::as_raw_fd);
+        let name = sys::cstring(part)?;
+        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC;
+        match sys::openat(dirfd, &name, flags) {
+            // The previous directory descriptor is closed by this assignment.
+            Ok(next) => current = Some(next),
+            Err(e) => {
+                return match e.raw_os_error() {
+                    Some(libc::ELOOP | libc::ENOTDIR) => {
+                        let ancestor = ancestors[..=i]
+                            .iter()
+                            .map(|p| p.to_string_lossy())
+                            .collect::<Vec<_>>()
+                            .join("/");
+                        Ok(Locate::Dropped(DropCause::AncestorNotADirectory {
+                            ancestor,
+                        }))
+                    }
+                    Some(libc::ENOENT) => Ok(Locate::Dropped(DropCause::Vanished)),
+                    _ => Err(e),
+                };
+            }
+        }
+    }
+
+    Ok(Locate::Found(Located {
+        root,
+        parent: current,
+        name: sys::cstring(leaf)?,
+    }))
+}
+
+/// Whether `open` refused a file because of what the file is.
+///
+/// `ELOOP` is a symlink under `O_NOFOLLOW`; `ENXIO` is a socket, or a fifo
+/// that has no reader; `ENODEV` and the two "not supported" codes are other
+/// kinds of object. The last two are the same number on Linux and differ
+/// elsewhere, so each is compared on its own rather than listed as a pattern
+/// that would repeat a value.
+#[cfg(unix)]
+fn refused_by_type(code: i32) -> bool {
+    code == libc::ELOOP
+        || code == libc::ENXIO
+        || code == libc::ENODEV
+        || code == libc::EOPNOTSUPP
+        || code == libc::ENOTSUP
+}
+
+/// Turn a failed open of an entry's own name into a cause, or keep it an error.
+///
+/// `ENOENT` is the path having gone. A refusal `refuses` recognizes as being
+/// about the type is checked with `fstatat` — the kernel's code says only that
+/// the type was wrong, not what the type is — and the answer becomes the cause.
+/// Whatever is left (permissions, a disk error), and a refusal when the thing
+/// is in fact the `expected` class, is the original error: nothing here has
+/// been explained, so the run does not pretend it has.
+#[cfg(unix)]
+fn explain_failure(
+    at: &Located<'_>,
+    err: io::Error,
+    refuses: fn(i32) -> bool,
+    expected: EntryClass,
+) -> io::Result<DropCause> {
+    let Some(code) = err.raw_os_error() else {
+        return Err(err);
+    };
+    if code == libc::ENOENT {
+        return Ok(DropCause::Vanished);
+    }
+    if !refuses(code) {
+        return Err(err);
+    }
+    match sys::class_at(at.dirfd(), &at.name) {
+        Ok(class) if class == expected => Err(err),
+        Ok(class) => Ok(became(class)),
+        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(DropCause::Vanished),
+        Err(_) => Err(err),
+    }
+}
+
+/// Open a scanned regular file for reading, without following a link and
+/// without blocking.
+///
+/// The leaf is opened `O_NOFOLLOW | O_NONBLOCK | O_NOCTTY`: a symlink is
+/// refused instead of followed, a fifo opens at once instead of waiting for a
+/// writer, and a terminal does not become the process's controlling one. The
+/// open file is then `fstat`ed, and only a regular file is kept — a device or
+/// a directory that opened fine is still not something to read. `O_NONBLOCK` is
+/// cleared before the file is handed back.
+///
+/// # Errors
+///
+/// Any failure other than the path having gone or changed type, such as
+/// permission denied; those stop the run.
+#[cfg(unix)]
+fn open_regular(root: &RootDir, entry: &Entry) -> io::Result<OpenOutcome> {
+    let at = match locate(root, entry)? {
+        Locate::Found(at) => at,
+        Locate::Dropped(cause) => return Ok(OpenOutcome::Dropped(cause)),
+    };
+    // Look before opening: opening a device can itself do something (rewind a
+    // tape, raise a serial line), so a path that is already known not to be a
+    // regular file is never opened. The `fstat` after the open still decides,
+    // for a path that changes between this look and the open.
+    match sys::class_at(at.dirfd(), &at.name) {
+        Ok(EntryClass::Regular) => {}
+        Ok(class) => return Ok(OpenOutcome::Dropped(became(class))),
+        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
+            return Ok(OpenOutcome::Dropped(DropCause::Vanished));
+        }
+        Err(e) => return Err(e),
+    }
+    let flags =
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC;
+    let fd = match sys::openat(at.dirfd(), &at.name, flags) {
+        Ok(fd) => fd,
+        Err(e) => {
+            return explain_failure(&at, e, refused_by_type, EntryClass::Regular)
+                .map(OpenOutcome::Dropped);
+        }
+    };
+
+    let file = File::from(fd);
+    let meta = file.metadata()?;
+    let class = EntryClass::of(meta.file_type());
+    if class != EntryClass::Regular {
+        return Ok(OpenOutcome::Dropped(became(class)));
+    }
+    sys::clear_nonblocking(&file)?;
+    Ok(OpenOutcome::Opened(file, meta))
+}
+
+/// Open a scanned directory and take its metadata from the open descriptor.
+///
+/// Reached the same way as a file, so that the metadata is never that of a
+/// directory outside the root.
+#[cfg(unix)]
+fn open_dir(root: &RootDir, entry: &Entry) -> io::Result<Observed<std::fs::Metadata>> {
+    let at = match locate(root, entry)? {
+        Locate::Found(at) => at,
+        Locate::Dropped(cause) => return Ok(Observed::Dropped(cause)),
+    };
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let fd = match sys::openat(at.dirfd(), &at.name, flags) {
+        Ok(fd) => fd,
+        Err(e) => {
+            return explain_failure(
+                &at,
+                e,
+                |code| code == libc::ELOOP || code == libc::ENOTDIR,
+                EntryClass::Dir,
+            )
+            .map(Observed::Dropped);
+        }
+    };
+
+    let meta = File::from(fd).metadata()?;
+    let class = EntryClass::of(meta.file_type());
+    if class != EntryClass::Dir {
+        return Ok(Observed::Dropped(became(class)));
+    }
+    Ok(Observed::Seen(meta))
+}
+
+/// Read a scanned symlink's target, relative to the directory that holds it.
+#[cfg(unix)]
+fn read_link(root: &RootDir, entry: &Entry) -> io::Result<Observed<PathBuf>> {
+    let at = match locate(root, entry)? {
+        Locate::Found(at) => at,
+        Locate::Dropped(cause) => return Ok(Observed::Dropped(cause)),
+    };
+    match sys::readlinkat(at.dirfd(), &at.name) {
+        Ok(target) => Ok(Observed::Seen(target)),
+        // `EINVAL` is "not a symlink".
+        Err(e) => explain_failure(&at, e, |code| code == libc::EINVAL, EntryClass::Symlink)
+            .map(Observed::Dropped),
+    }
+}
+
+/// The project root on a platform without `openat`.
+///
+/// Entries here are opened by path, so the guarantees of the unix version do
+/// not hold: a directory swapped for a symlink between the scan and the write is
+/// followed, and a path that became a fifo is only caught after it has been
+/// opened. What still holds is the part that needs no special calls — the
+/// opened file is `fstat`ed and only a regular file is read, and a path that is
+/// gone or changed type is recorded rather than aborting the run.
+#[cfg(not(unix))]
+struct RootDir;
+
+#[cfg(not(unix))]
+impl RootDir {
+    fn open(_path: &Path) -> io::Result<Self> {
+        Ok(Self)
+    }
+}
+
+/// Open a scanned regular file by path; see [`RootDir`] for what that gives up.
+#[cfg(not(unix))]
+fn open_regular(_root: &RootDir, entry: &Entry) -> io::Result<OpenOutcome> {
+    let file = match File::open(&entry.abs) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Ok(OpenOutcome::Dropped(DropCause::Vanished));
+        }
+        Err(e) => return Err(e),
+    };
+    let meta = file.metadata()?;
+    let class = EntryClass::of(meta.file_type());
+    if class != EntryClass::Regular {
+        return Ok(OpenOutcome::Dropped(became(class)));
+    }
+    Ok(OpenOutcome::Opened(file, meta))
+}
+
+/// Take a scanned directory's metadata by path, without following a link.
+#[cfg(not(unix))]
+fn open_dir(_root: &RootDir, entry: &Entry) -> io::Result<Observed<std::fs::Metadata>> {
+    let meta = match std::fs::symlink_metadata(&entry.abs) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Ok(Observed::Dropped(DropCause::Vanished));
+        }
+        Err(e) => return Err(e),
+    };
+    let class = EntryClass::of(meta.file_type());
+    if class != EntryClass::Dir {
+        return Ok(Observed::Dropped(became(class)));
+    }
+    Ok(Observed::Seen(meta))
+}
+
+/// Read a scanned symlink's target by path.
+#[cfg(not(unix))]
+fn read_link(_root: &RootDir, entry: &Entry) -> io::Result<Observed<PathBuf>> {
+    match std::fs::read_link(&entry.abs) {
+        Ok(target) => Ok(Observed::Seen(target)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Observed::Dropped(DropCause::Vanished)),
+        Err(e) => Err(e),
+    }
 }
 
 /// A reader that yields exactly `size` bytes of its source, hashing what it
@@ -529,6 +1123,8 @@ fn canonical_or_self(path: &Path) -> PathBuf {
 mod tests {
     use super::*;
     use crate::inspect;
+    #[cfg(unix)]
+    use crate::manifest::{SpecialKind, SpecialRecord};
     use std::fs;
     use tempfile::TempDir;
 
@@ -971,6 +1567,522 @@ mod tests {
         assert_eq!(
             names.iter().filter(|n| n.as_str() == TRAILER_NAME).count(),
             1
+        );
+    }
+
+    /// A socket in the root does not stop the run.
+    ///
+    /// This is the reproduction for the abort: a directory holding a running
+    /// program's state often has one, and `create` used to open it as a file.
+    #[cfg(unix)]
+    #[test]
+    fn test_create_succeeds_with_a_socket_in_the_root() {
+        let dir = TempDir::new().expect("tempdir");
+        let root = dir.path().join("proj");
+        fs::create_dir_all(&root).expect("mkdir");
+        touch(&root.join("a.txt"), "a");
+        // Kept alive: the socket file must exist while `create` runs.
+        let _listener =
+            std::os::unix::net::UnixListener::bind(root.join("s.sock")).expect("bind socket");
+        let out = dir.path().join("proj.pack");
+
+        let report = create(&CreateOptions::new(&root, &out, "0.25.0"))
+            .expect("a socket must not abort the pack");
+
+        assert!(out.is_file());
+        assert_eq!(
+            report.manifest.skipped_special,
+            vec![SpecialRecord {
+                path: "s.sock".to_string(),
+                kind: SpecialKind::Socket,
+            }]
+        );
+        let payload = crate::inspect::list_payload_paths(&out).expect("list");
+        assert!(payload.iter().any(|p| p == "a.txt"));
+        assert!(
+            !payload.iter().any(|p| p == "s.sock"),
+            "a socket is not payload: {payload:?}"
+        );
+        assert!(matches!(
+            crate::integrity::verify_archive(&out)
+                .expect("verify")
+                .outcome,
+            crate::integrity::VerifyOutcome::Verified { .. }
+        ));
+        // The record travels in the archive's own manifest.
+        assert_eq!(
+            inspect::inspect(&out).expect("inspect").skipped_special,
+            report.manifest.skipped_special
+        );
+    }
+
+    /// Run `f` on another thread and fail, instead of hanging, if it does not
+    /// finish: the bug being guarded against is a `create` that blocks forever.
+    #[cfg(unix)]
+    fn finishes_within<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the run did not finish: it is blocked on a fifo")
+    }
+
+    /// A fifo in the root neither blocks the run nor ends up in the payload.
+    #[cfg(unix)]
+    #[test]
+    fn test_create_does_not_block_on_a_fifo() {
+        let dir = TempDir::new().expect("tempdir");
+        let root = dir.path().join("proj");
+        fs::create_dir_all(&root).expect("mkdir");
+        touch(&root.join("a.txt"), "a");
+        touch(&root.join("run/b.txt"), "b");
+        scan::make_fifo(&root.join("run/events"));
+        let out = dir.path().join("proj.pack");
+
+        let report = finishes_within({
+            let (root, out) = (root.clone(), out.clone());
+            move || create(&CreateOptions::new(&root, &out, "0.25.0"))
+        })
+        .expect("a fifo must not abort the pack");
+
+        assert_eq!(
+            report.manifest.skipped_special,
+            vec![SpecialRecord {
+                path: "run/events".to_string(),
+                kind: SpecialKind::Fifo,
+            }]
+        );
+        let payload = crate::inspect::list_payload_paths(&out).expect("list");
+        assert!(payload.iter().any(|p| p == "run/b.txt"));
+        assert!(!payload.iter().any(|p| p == "run/events"), "{payload:?}");
+        assert!(matches!(
+            crate::integrity::verify_archive(&out)
+                .expect("verify")
+                .outcome,
+            crate::integrity::VerifyOutcome::Verified { .. }
+        ));
+    }
+
+    /// An `Entry` as the scan would have made it, for a path that is then
+    /// changed on disk.
+    #[cfg(unix)]
+    fn entry_at(root: &Path, rel: &str, kind: EntryKind) -> Entry {
+        Entry {
+            rel: rel.to_string(),
+            abs: root.join(rel),
+            kind,
+            size: 0,
+            id: None,
+        }
+    }
+
+    /// What `open_regular` does with `rel`, expecting it to return.
+    #[cfg(unix)]
+    fn opened(root: &Path, rel: &str) -> io::Result<OpenOutcome> {
+        let root_dir = RootDir::open(root).expect("open root");
+        open_regular(&root_dir, &entry_at(root, rel, EntryKind::File))
+    }
+
+    #[cfg(unix)]
+    fn dropped_cause(outcome: io::Result<OpenOutcome>) -> DropCause {
+        match outcome.expect("open_regular should not fail") {
+            OpenOutcome::Dropped(cause) => cause,
+            OpenOutcome::Opened(..) => panic!("expected the entry to be dropped"),
+        }
+    }
+
+    /// A file replaced by a symlink is not followed, and is recorded as one.
+    #[cfg(unix)]
+    #[test]
+    fn test_open_regular_refuses_a_symlink() {
+        let dir = TempDir::new().expect("tempdir");
+        let root = dir.path();
+        touch(&root.join("target.txt"), "t");
+        std::os::unix::fs::symlink("target.txt", root.join("f")).expect("symlink");
+
+        assert_eq!(dropped_cause(opened(root, "f")), DropCause::BecameSymlink);
+    }
+
+    /// A file replaced by a fifo is recognized without waiting for a writer.
+    #[cfg(unix)]
+    #[test]
+    fn test_open_regular_does_not_block_on_a_fifo() {
+        let dir = TempDir::new().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        scan::make_fifo(&root.join("f"));
+
+        let outcome = finishes_within(move || opened(&root, "f"));
+
+        assert_eq!(
+            dropped_cause(outcome),
+            DropCause::BecameSpecial {
+                kind: SpecialKind::Fifo
+            }
+        );
+    }
+
+    /// A file replaced by a socket is recognized rather than failing the run.
+    #[cfg(unix)]
+    #[test]
+    fn test_open_regular_recognizes_a_socket() {
+        let dir = TempDir::new().expect("tempdir");
+        let root = dir.path();
+        let _listener =
+            std::os::unix::net::UnixListener::bind(root.join("f")).expect("bind socket");
+
+        assert_eq!(
+            dropped_cause(opened(root, "f")),
+            DropCause::BecameSpecial {
+                kind: SpecialKind::Socket
+            }
+        );
+    }
+
+    /// A file replaced by a directory is recorded as one.
+    #[cfg(unix)]
+    #[test]
+    fn test_open_regular_recognizes_a_directory() {
+        let dir = TempDir::new().expect("tempdir");
+        let root = dir.path();
+        fs::create_dir(root.join("f")).expect("mkdir");
+
+        assert_eq!(dropped_cause(opened(root, "f")), DropCause::BecameDir);
+    }
+
+    /// A file that is gone is recorded as vanished, not an error.
+    #[cfg(unix)]
+    #[test]
+    fn test_open_regular_reports_a_missing_file_as_vanished() {
+        let dir = TempDir::new().expect("tempdir");
+
+        assert_eq!(
+            dropped_cause(opened(dir.path(), "gone.txt")),
+            DropCause::Vanished
+        );
+        assert_eq!(
+            dropped_cause(opened(dir.path(), "no/such/dir/gone.txt")),
+            DropCause::Vanished,
+            "a missing ancestor is the file being gone, too"
+        );
+    }
+
+    /// A directory on the way replaced by a symlink to the outside is not
+    /// walked through: nothing outside the root is opened.
+    #[cfg(unix)]
+    #[test]
+    fn test_open_regular_does_not_walk_through_a_replaced_ancestor() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().expect("tempdir");
+        let root = dir.path().join("root");
+        let outside = dir.path().join("outside");
+        touch(&outside.join("x"), "OUTSIDE");
+        touch(&outside.join("deep/y"), "OUTSIDE");
+        fs::create_dir_all(root.join("m")).expect("mkdir");
+        std::os::unix::fs::symlink(&outside, root.join("a")).expect("symlink");
+        std::os::unix::fs::symlink(outside.join("deep"), root.join("m/n")).expect("symlink");
+        // Unreadable, so that opening it would be an error rather than a drop
+        // (as an ordinary user; root reads it regardless, and the assertions
+        // below still hold because the walk stops at the link).
+        fs::set_permissions(outside.join("x"), fs::Permissions::from_mode(0o000)).expect("chmod");
+
+        assert_eq!(
+            dropped_cause(opened(&root, "a/x")),
+            DropCause::AncestorNotADirectory {
+                ancestor: "a".to_string()
+            }
+        );
+        assert_eq!(
+            dropped_cause(opened(&root, "m/n/y")),
+            DropCause::AncestorNotADirectory {
+                ancestor: "m/n".to_string()
+            },
+            "the ancestor is named by its path from the root"
+        );
+    }
+
+    /// An ancestor replaced by a regular file is not a directory either.
+    #[cfg(unix)]
+    #[test]
+    fn test_open_regular_reports_an_ancestor_that_became_a_file() {
+        let dir = TempDir::new().expect("tempdir");
+        let root = dir.path();
+        touch(&root.join("d"), "now a file");
+
+        assert_eq!(
+            dropped_cause(opened(root, "d/x")),
+            DropCause::AncestorNotADirectory {
+                ancestor: "d".to_string()
+            }
+        );
+    }
+
+    /// A regular file opens, reads its content, and is not left non-blocking.
+    #[cfg(unix)]
+    #[test]
+    fn test_open_regular_opens_a_regular_file() {
+        let dir = TempDir::new().expect("tempdir");
+        let root = dir.path();
+        touch(&root.join("sub/f.txt"), "content");
+
+        let OpenOutcome::Opened(mut file, meta) = opened(root, "sub/f.txt").expect("open_regular")
+        else {
+            panic!("a regular file must open");
+        };
+
+        assert_eq!(meta.len(), 7);
+        assert_eq!(read_all(&mut file), b"content");
+        // SAFETY: the descriptor belongs to `file`, which is alive; `F_GETFL`
+        // takes no further argument.
+        let flags = unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&file), libc::F_GETFL) };
+        assert!(flags >= 0);
+        assert_eq!(flags & libc::O_NONBLOCK, 0, "reads must be ordinary reads");
+    }
+
+    /// A name with a NUL cannot reach the kernel and is reported as bad input.
+    #[cfg(unix)]
+    #[test]
+    fn test_open_regular_rejects_a_nul_in_a_name() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = TempDir::new().expect("tempdir");
+        let root_dir = RootDir::open(dir.path()).expect("open root");
+        let mut entry = entry_at(dir.path(), "x", EntryKind::File);
+        entry.abs = dir.path().join(std::ffi::OsStr::from_bytes(b"a\0b"));
+
+        let Err(err) = open_regular(&root_dir, &entry) else {
+            panic!("a NUL in a name must be an error");
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    /// A directory entry is read through the same walk.
+    #[cfg(unix)]
+    #[test]
+    fn test_open_dir_recognizes_what_replaced_it() {
+        let dir = TempDir::new().expect("tempdir");
+        let root = dir.path();
+        fs::create_dir(root.join("real")).expect("mkdir");
+        touch(&root.join("now_file"), "f");
+        std::os::unix::fs::symlink("real", root.join("now_link")).expect("symlink");
+        let root_dir = RootDir::open(root).expect("open root");
+        let look = |rel: &str| open_dir(&root_dir, &entry_at(root, rel, EntryKind::Dir));
+
+        assert!(matches!(
+            look("real").expect("dir"),
+            Observed::Seen(meta) if meta.is_dir()
+        ));
+        assert!(matches!(
+            look("now_file").expect("file"),
+            Observed::Dropped(DropCause::BecameFile)
+        ));
+        assert!(matches!(
+            look("now_link").expect("link"),
+            Observed::Dropped(DropCause::BecameSymlink)
+        ));
+        assert!(matches!(
+            look("gone").expect("gone"),
+            Observed::Dropped(DropCause::Vanished)
+        ));
+    }
+
+    /// A symlink entry is read through the same walk, and a path that stopped
+    /// being a link is explained.
+    #[cfg(unix)]
+    #[test]
+    fn test_read_link_recognizes_what_replaced_it() {
+        let dir = TempDir::new().expect("tempdir");
+        let root = dir.path();
+        std::os::unix::fs::symlink("somewhere/else", root.join("link")).expect("symlink");
+        touch(&root.join("now_file"), "f");
+        fs::create_dir(root.join("now_dir")).expect("mkdir");
+        let root_dir = RootDir::open(root).expect("open root");
+        let look = |rel: &str| read_link(&root_dir, &entry_at(root, rel, EntryKind::Symlink));
+
+        assert!(matches!(
+            look("link").expect("link"),
+            Observed::Seen(target) if target == Path::new("somewhere/else")
+        ));
+        assert!(matches!(
+            look("now_file").expect("file"),
+            Observed::Dropped(DropCause::BecameFile)
+        ));
+        assert!(matches!(
+            look("now_dir").expect("dir"),
+            Observed::Dropped(DropCause::BecameDir)
+        ));
+        assert!(matches!(
+            look("gone").expect("gone"),
+            Observed::Dropped(DropCause::Vanished)
+        ));
+    }
+
+    /// A link target longer than the first buffer is read whole.
+    #[cfg(unix)]
+    #[test]
+    fn test_read_link_reads_a_long_target() {
+        let dir = TempDir::new().expect("tempdir");
+        let root = dir.path();
+        let target = "t/".repeat(700);
+        std::os::unix::fs::symlink(&target, root.join("long")).expect("symlink");
+        let root_dir = RootDir::open(root).expect("open root");
+
+        let seen =
+            read_link(&root_dir, &entry_at(root, "long", EntryKind::Symlink)).expect("read_link");
+        assert!(matches!(seen, Observed::Seen(t) if t == Path::new(&target)));
+    }
+
+    /// True if any entry body in the archive contains `needle`.
+    #[cfg(unix)]
+    fn archive_contains(archive: &Path, needle: &[u8]) -> bool {
+        let decoder = zstd::stream::Decoder::new(File::open(archive).expect("open")).expect("zstd");
+        let mut tar = tar::Archive::new(decoder);
+        for entry in tar.entries().expect("entries") {
+            let mut entry = entry.expect("entry");
+            let mut body = Vec::new();
+            entry.read_to_end(&mut body).expect("read");
+            if body.windows(needle.len()).any(|w| w == needle) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The end-to-end case for the escape: after the scan, a directory is
+    /// replaced by a symlink to a directory outside the root. What is outside
+    /// is not packed, and the paths are recorded instead.
+    ///
+    /// This runs the write step against a scan taken before the swap, through
+    /// the same function `create` uses.
+    #[cfg(unix)]
+    #[test]
+    fn test_directory_swapped_for_an_outside_link_after_the_scan_is_not_followed() {
+        let dir = TempDir::new().expect("tempdir");
+        let root = fs::canonicalize({
+            fs::create_dir_all(dir.path().join("proj")).expect("mkdir");
+            dir.path().join("proj")
+        })
+        .expect("canonicalize");
+        let outside = dir.path().join("outside");
+        touch(&root.join("d/x"), "inside");
+        touch(&root.join("keep.txt"), "kept");
+        touch(&outside.join("x"), "SECRET-OUTSIDE");
+        let opts = CreateOptions::new(&root, dir.path().join("proj.pack"), "0.25.0");
+        let scanned = scan::scan_with(&root, &opts.rules).expect("scan");
+        assert!(scanned.entries.iter().any(|e| e.rel == "d/x"));
+
+        fs::remove_dir_all(root.join("d")).expect("remove d");
+        std::os::unix::fs::symlink(&outside, root.join("d")).expect("symlink");
+
+        let report = create_from_scan(&opts, &root, &scanned).expect("create");
+
+        let payload = crate::inspect::list_payload_paths(&opts.out).expect("list");
+        assert!(payload.iter().any(|p| p == "keep.txt"));
+        assert!(
+            !payload.iter().any(|p| p == "d/x"),
+            "nothing may be packed through the swapped directory: {payload:?}"
+        );
+        assert!(
+            !archive_contains(&opts.out, b"SECRET-OUTSIDE"),
+            "content from outside the root must not be in the archive"
+        );
+        assert!(report.dropped_during_pack.contains(&DroppedRecord {
+            path: "d/x".to_string(),
+            cause: DropCause::AncestorNotADirectory {
+                ancestor: "d".to_string()
+            },
+        }));
+        assert!(report.dropped_during_pack.contains(&DroppedRecord {
+            path: "d".to_string(),
+            cause: DropCause::BecameSymlink,
+        }));
+        assert!(matches!(
+            crate::integrity::verify_archive(&opts.out)
+                .expect("verify")
+                .outcome,
+            crate::integrity::VerifyOutcome::Verified { .. }
+        ));
+    }
+
+    /// Files that vanish, turn into fifos, or are replaced by other kinds of
+    /// entry after the scan are recorded and the run goes on.
+    #[cfg(unix)]
+    #[test]
+    fn test_entries_changed_after_the_scan_are_recorded_not_fatal() {
+        let dir = TempDir::new().expect("tempdir");
+        fs::create_dir_all(dir.path().join("proj")).expect("mkdir");
+        let root = fs::canonicalize(dir.path().join("proj")).expect("canonicalize");
+        touch(&root.join("keep.txt"), "kept");
+        touch(&root.join("gone.txt"), "g");
+        touch(&root.join("pipe.txt"), "p");
+        touch(&root.join("was_file.txt"), "f");
+        fs::create_dir(root.join("was_dir")).expect("mkdir");
+        std::os::unix::fs::symlink("keep.txt", root.join("was_link")).expect("symlink");
+        let out = dir.path().join("proj.pack");
+        let opts = CreateOptions::new(&root, &out, "0.25.0");
+        let scanned = scan::scan_with(&root, &opts.rules).expect("scan");
+
+        fs::remove_file(root.join("gone.txt")).expect("remove");
+        fs::remove_file(root.join("pipe.txt")).expect("remove");
+        scan::make_fifo(&root.join("pipe.txt"));
+        fs::remove_file(root.join("was_file.txt")).expect("remove");
+        fs::create_dir(root.join("was_file.txt")).expect("mkdir");
+        fs::remove_dir(root.join("was_dir")).expect("remove");
+        touch(&root.join("was_dir"), "now a file");
+        fs::remove_file(root.join("was_link")).expect("remove");
+        touch(&root.join("was_link"), "now a file");
+
+        let report = finishes_within({
+            let (opts, root) = (opts.clone(), root.clone());
+            move || create_from_scan(&opts, &root, &scanned)
+        })
+        .expect("create");
+
+        let mut dropped: Vec<(String, DropCause)> = report
+            .dropped_during_pack
+            .iter()
+            .map(|r| (r.path.clone(), r.cause.clone()))
+            .collect();
+        dropped.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            dropped,
+            vec![
+                ("gone.txt".to_string(), DropCause::Vanished),
+                (
+                    "pipe.txt".to_string(),
+                    DropCause::BecameSpecial {
+                        kind: SpecialKind::Fifo
+                    }
+                ),
+                ("was_dir".to_string(), DropCause::BecameFile),
+                ("was_file.txt".to_string(), DropCause::BecameDir),
+                ("was_link".to_string(), DropCause::BecameFile),
+            ]
+        );
+        let payload = crate::inspect::list_payload_paths(&out).expect("list");
+        assert_eq!(payload, vec!["keep.txt".to_string()]);
+        assert!(matches!(
+            crate::integrity::verify_archive(&out)
+                .expect("verify")
+                .outcome,
+            crate::integrity::VerifyOutcome::Verified { entries: 1 }
+        ));
+    }
+
+    /// A dry run reads nothing, so it drops nothing.
+    #[test]
+    fn test_dry_run_reports_nothing_dropped() {
+        let dir = TempDir::new().expect("tempdir");
+        let root = dir.path().join("proj");
+        fs::create_dir_all(&root).expect("mkdir");
+        touch(&root.join("a.txt"), "a");
+        let mut opts = CreateOptions::new(&root, dir.path().join("o.pack"), "0.25.0");
+        opts.dry_run = true;
+
+        assert!(
+            create(&opts)
+                .expect("dry run")
+                .dropped_during_pack
+                .is_empty()
         );
     }
 

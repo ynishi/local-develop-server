@@ -2451,8 +2451,13 @@ links are expected by design \
 (a shared dotfile tree), packing them without reporting them. Nothing is suppressed unless \
 configured, and every rule that suppressed something is echoed back in `no_link_report_applied`, so \
 an empty `symlinks` list is never ambiguous. `kept_over_secret` names any file a `keep` glob carried \
-past the secret rules. Set `dry_run` to classify and report without writing anything. \
-Returns JSON {out_path, dry_run, stats, skipped_secret, skipped_cache, skipped_noise, symlinks, \
+past the secret rules. Sockets, fifos and devices are never opened and are skipped, each listed in \
+`skipped_special` with its kind; a file that vanished, or changed into a link, directory, fifo or \
+socket (or sits behind a directory that was replaced) while the pack was running is listed in \
+`dropped_during_pack` with what was found, and is not counted in `stats`. Set `dry_run` to classify and report without writing \
+anything. \
+Returns JSON {out_path, dry_run, stats, skipped_secret, skipped_cache, skipped_noise, \
+skipped_special, dropped_during_pack, symlinks, \
 worktrees, worktree_of, no_link_report_applied, kept_over_secret}. Nothing is dropped without a \
 record: `skipped_noise` accounts even for `.DS_Store`, so a path present in the source tree and \
 absent from the payload can always be explained by one of these lists."
@@ -2492,10 +2497,12 @@ absent from the payload can always be explained by one of these lists."
             "out_path": report.out_path.display().to_string(),
             "dry_run": report.dry_run,
             "compressed_bytes": report.compressed_bytes,
-            "stats": m.stats,
+            "stats": report.written,
             "skipped_secret": m.skipped_secret,
             "skipped_cache": m.skipped_cache,
             "skipped_noise": m.skipped_noise,
+            "skipped_special": m.skipped_special,
+            "dropped_during_pack": report.dropped_during_pack,
             "symlinks": m.symlinks,
             "worktrees": m.worktrees,
             "worktree_of": m.worktree_of,
@@ -2580,7 +2587,8 @@ behind (secrets, caches) plus what needs attention on restore (symlinks, worktre
 `worktree_of` is set when the pack is itself a worktree checkout, and names the repository whose \
 pack has to be restored beside it. `no_link_report_applied` names the rules that kept some of the \
 project's links out of `symlinks`, and `kept_over_secret` any file a `keep` glob carried past the \
-secret rules. Set `files` to also list every packed path, which does read the whole archive. \
+secret rules. `skipped_special` lists the sockets, fifos and devices the pack left out, each with \
+its kind. Set `files` to also list every packed path, which does read the whole archive. \
 This reads only the manifest at the head of the archive and does NOT establish integrity: a \
 truncated or corrupted archive whose first entry survives inspects as fine. Use `pack_verify` to \
 check that the archive is intact."
@@ -2615,6 +2623,7 @@ check that the archive is intact."
             "skipped_secret": manifest.skipped_secret,
             "skipped_cache": manifest.skipped_cache,
             "skipped_noise": manifest.skipped_noise,
+            "skipped_special": manifest.skipped_special,
             "symlinks": manifest.symlinks,
             "worktrees": manifest.worktrees,
             "worktree_of": manifest.worktree_of,
@@ -3230,8 +3239,13 @@ including a hand-written one, `frontend/dist` drops the build output you meant.
   `skipped_noise`. There is nothing to do about it; it is recorded because a
   path that is in the source tree and not in the payload should always be
   explainable by one of these lists.
+- **Special files** (sockets, fifos, devices) are never opened, and are listed
+  in `skipped_special` with their kind (`socket`, `fifo`, `char_device`,
+  `block_device`). They hold no content to carry — a socket is the address of
+  a running program — and opening a fifo would block until someone wrote to it,
+  which is how a directory with one in it used to be impossible to pack.
 
-Both lists are extensible via `[pack]` in `~/.config/lds/config.toml`.
+Both the secret and cache lists are extensible via `[pack]` in `$HOME/.config/lds/config.toml`.
 
 ## Writing the archive
 
@@ -3240,6 +3254,14 @@ file into place only once it is complete and on disk. A failed run leaves
 nothing at `out`, and an archive that was already there is left as it was —
 the output path never holds a half-written archive whose intact manifest would
 let it pass for a good one.
+
+Files are read without following links and without ever blocking: each is
+opened relative to the project root, one directory at a time, refusing a
+symlink at every step. A path that vanished after the scan, or became a link, a
+directory, a fifo or a socket — or sits behind a directory that was replaced by
+a link to somewhere else — is not packed, and is listed in `dropped_during_pack`
+(on `pack_create`, and in the archive's trailer) with what was found. Nothing
+outside the root is read, and the run goes on.
 
 ## Restoring
 
@@ -3309,6 +3331,8 @@ if it is what you expect.
 | `missing_worktree_parent` | restore | this pack is a worktree and its repository is not beside it, so the restored tree has no repository at all |
 | `no_link_report_applied` | inspect / create | `no_link_report` rules that actually kept links out of `symlinks`; absent means nothing was filtered |
 | `kept_over_secret` | inspect / create | files a `keep` glob carried past a secret rule — the only way a secret-matching file is inside the archive |
+| `skipped_special[]` | inspect / create | sockets, fifos and devices that were not packed, each with its `kind`; nothing to carry, listed so the path is accounted for |
+| `dropped_during_pack[]` | create | paths that vanished or changed into something else between the scan and the read, each with a `cause` saying which; not in the payload |
 | `skipped_cache[]` | inspect / create / restore | dropped caches with `file_count` / `total_bytes`; figures that do not look like a build tree's mean the rule caught the wrong directory |
 | `skipped_cache[].secrets` | inspect / create / restore | credential-looking files that were inside a dropped cache — not packed, but worth knowing are on your disk |
 | `dangling_symlinks` | restore | restored links whose targets do not exist here |

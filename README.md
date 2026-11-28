@@ -151,9 +151,18 @@ therefore end up dirtier than the machine the pack came from.
 | secrets (`.env`, `*.pem`, `id_rsa`, …) | **not packed**, reported — moving credentials stays yours to do |
 | caches (`target/`, `node_modules/`, …) | **not packed**, recorded with the file count, size, and any credentials inside them |
 | OS debris (`.DS_Store`, `Thumbs.db`) | **not packed**, recorded |
+| special files (sockets, fifos, devices) | **not packed**, never opened, recorded with their kind in `skipped_special` — a directory holding a running program's socket packs like any other |
 | symlinks | packed as links, never followed; recorded so a restore elsewhere names what dangles |
 
 State outside the project root (`~/.config/...`) is not collected.
+
+While reading, `create` never follows a link and never opens a fifo: each file
+is opened relative to the project root, one directory at a time, refusing a
+symlink at every step, so a file replaced by a link — or a directory replaced by
+one — after the scan cannot pull in anything from outside the root or stall the
+run. Anything that vanished, or changed into something it will not pack, between
+the scan and the read is left out of the archive and listed in
+`dropped_during_pack`.
 
 Nothing is dropped without a record: a path in your tree and not in the payload
 can always be pointed at one of those lists. That matters most for caches, where

@@ -82,8 +82,9 @@ pub use integrity::{
 };
 pub use manifest::{
     CacheRecord, DigestAlgorithm, KeptOverSecret, MANIFEST_NAME, Manifest, PACK_FORMAT_VERSION,
-    SkipRecord, Stats, SymlinkRecord, WorktreeOrigin, WorktreeRecord,
+    SkipRecord, SpecialKind, SpecialRecord, Stats, SymlinkRecord, WorktreeOrigin, WorktreeRecord,
 };
 pub use restore::{HardLinkRecord, RestoreOptions, RestoreReport, WorktreeConflict, restore};
 pub use rules::{DEFAULT_CACHE_DIRS, DEFAULT_KEEP, DEFAULT_SECRET_GLOBS, PackRules, RuleOverrides};
-pub use scan::{Scan, scan, scan_with};
+pub use scan::{EntryClass, FileId, Scan, scan, scan_with};
+pub use trailer::{DropCause, DroppedRecord};

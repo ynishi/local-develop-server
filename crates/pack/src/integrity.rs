@@ -694,6 +694,7 @@ mod tests {
             skipped_cache: Vec::new(),
             skipped_secret: Vec::new(),
             skipped_noise: Vec::new(),
+            skipped_special: Vec::new(),
             symlinks: Vec::new(),
             worktrees: Vec::new(),
             worktree_of: None,
@@ -747,6 +748,7 @@ mod tests {
                 })
                 .collect(),
             written: Stats::default(),
+            dropped_during_pack: Vec::new(),
         }
     }
 
@@ -942,6 +944,40 @@ mod tests {
         hand_built(&out, &manifest, files, Some(&trailer));
 
         assert_eq!(outcome(&out), VerifyOutcome::Verified { entries: 2 });
+    }
+
+    /// A path the trailer lists as dropped is absent from its entries and from
+    /// the archive, and the archive still verifies: the record explains the
+    /// absence, and there is nothing for verification to find missing.
+    #[test]
+    fn test_archive_with_a_dropped_entry_verifies() {
+        let dir = TempDir::new().expect("tempdir");
+        let out = dir.path().join("dropped.pack");
+        let manifest = manifest_with(Some(DigestAlgorithm::Sha256))
+            .to_toml()
+            .expect("toml");
+        let files: &[(&str, &[u8])] = &[("a.txt", b"hello")];
+        let mut trailer = trailer_for(&manifest, files);
+        trailer.dropped_during_pack = vec![
+            crate::trailer::DroppedRecord {
+                path: "gone.txt".to_string(),
+                cause: crate::trailer::DropCause::Vanished,
+            },
+            crate::trailer::DroppedRecord {
+                path: "d/x".to_string(),
+                cause: crate::trailer::DropCause::AncestorNotADirectory {
+                    ancestor: "d".to_string(),
+                },
+            },
+        ];
+        hand_built(
+            &out,
+            &manifest,
+            files,
+            Some(&trailer.to_toml().expect("toml")),
+        );
+
+        assert_eq!(outcome(&out), VerifyOutcome::Verified { entries: 1 });
     }
 
     /// A file whose content differs from the trailer's digest is named.

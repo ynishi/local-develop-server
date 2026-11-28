@@ -97,6 +97,16 @@ pub struct Manifest {
     /// manifest cannot account for.
     #[serde(default)]
     pub skipped_noise: Vec<SkipRecord>,
+    /// Sockets, fifos and device nodes that were not packed, each with its kind.
+    ///
+    /// They are not content: a socket is the address of a running program, a
+    /// fifo or a device is a way to talk to one, and none holds bytes to carry.
+    /// They are never opened — opening a fifo blocks until someone writes to it
+    /// — and are listed so that a path in the source tree that is missing from
+    /// the payload is always accounted for. Absent in archives written before
+    /// this field existed, which read back as empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_special: Vec<SpecialRecord>,
     /// Symlinks recorded verbatim, one entry each — the complete list, so it
     /// can be redirected to a file and processed.
     ///
@@ -173,6 +183,54 @@ pub struct SkipRecord {
     pub path: String,
     /// Why it was skipped (matched pattern or rule name).
     pub reason: String,
+}
+
+/// What kind of file-system object a path that is neither a regular file, a
+/// directory nor a symlink turned out to be.
+///
+/// It is stored in the manifest and in the trailer, so it is a closed set with
+/// an explicit [`Self::Unknown`] for anything the platform cannot name — a new
+/// kind of object must not make an older record unreadable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpecialKind {
+    /// A unix domain socket.
+    Socket,
+    /// A named pipe.
+    Fifo,
+    /// A character device.
+    CharDevice,
+    /// A block device.
+    BlockDevice,
+    /// Something else, or a platform that cannot tell — and any kind written
+    /// by a newer build that this one has no name for.
+    #[serde(other)]
+    Unknown,
+}
+
+/// The kind in words, for a person reading a report.
+///
+/// This is prose, not the stored name: the stored name comes from the serde
+/// derive alone, and nothing parses this text back.
+impl std::fmt::Display for SpecialKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Socket => "socket",
+            Self::Fifo => "named pipe",
+            Self::CharDevice => "character device",
+            Self::BlockDevice => "block device",
+            Self::Unknown => "special file of an unrecognized kind",
+        })
+    }
+}
+
+/// A socket, fifo or device that was left out of the pack.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpecialRecord {
+    /// Path relative to the project root.
+    pub path: String,
+    /// What the path is.
+    pub kind: SpecialKind,
 }
 
 /// A cache directory that was dropped, and the size of what went with it.
@@ -323,6 +381,16 @@ mod tests {
                 path: "sub/.DS_Store".to_string(),
                 reason: "os debris: .DS_Store".to_string(),
             }],
+            skipped_special: vec![
+                SpecialRecord {
+                    path: "run/app.sock".to_string(),
+                    kind: SpecialKind::Socket,
+                },
+                SpecialRecord {
+                    path: "run/events".to_string(),
+                    kind: SpecialKind::Fifo,
+                },
+            ],
             symlinks: vec![SymlinkRecord {
                 path: "link".to_string(),
                 target: "/elsewhere".to_string(),
@@ -355,6 +423,11 @@ mod tests {
         assert_eq!(parsed.skipped_cache[0].total_bytes, 4_200_000_000);
         assert_eq!(parsed.skipped_cache[0].secrets[0].path, "target/tmp/.npmrc");
         assert_eq!(parsed.skipped_noise[0].path, "sub/.DS_Store");
+        assert_eq!(parsed.skipped_special, original.skipped_special);
+        assert!(
+            text.contains("kind = \"socket\"") && text.contains("kind = \"fifo\""),
+            "special kinds are written as snake_case names: {text}"
+        );
         assert_eq!(parsed.skipped_secret.len(), 1);
         assert_eq!(parsed.symlinks[0].target, "/elsewhere");
         assert_eq!(parsed.worktrees[0].name, "wt");
@@ -421,6 +494,14 @@ total_bytes = 0
         assert!(parsed.skipped_cache.is_empty());
         assert!(parsed.skipped_noise.is_empty());
         assert!(parsed.skipped_secret.is_empty());
+        assert!(
+            parsed.skipped_special.is_empty(),
+            "an archive from before special files were recorded has none"
+        );
+        assert!(
+            !parsed.to_toml().expect("serialize").contains("special"),
+            "an empty list is not written"
+        );
         assert!(parsed.symlinks.is_empty());
         assert!(parsed.worktrees.is_empty());
         assert!(
