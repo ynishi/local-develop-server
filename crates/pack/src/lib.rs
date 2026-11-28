@@ -48,6 +48,15 @@
 //! trailers existed has nothing to check against: verifying it reports
 //! [`VerifyOutcome::Unverifiable`], which is neither a pass nor a failure.
 //!
+//! # Results a program can read
+//!
+//! Every operation's report carries an [`Attention`] list — the items a caller
+//! should look at, empty when there are none — and an `outcome()` that folds it
+//! into [`Outcome::Success`], [`Outcome::Attention`] or [`Outcome::Failure`].
+//! A reader that saw only the manifest says so through [`TrailerState`] in its
+//! [`PackRecord`], so "the trailer reported nothing" and "nobody read the
+//! trailer" cannot be mistaken for each other.
+//!
 //! # Example
 //!
 //! ```no_run
@@ -63,20 +72,25 @@
 //! # Ok::<(), lds_pack::PackError>(())
 //! ```
 
+pub mod attention;
 mod contained;
 pub mod create;
 pub mod error;
 pub mod inspect;
 pub mod integrity;
 pub mod manifest;
+pub mod record;
 pub mod restore;
 pub mod rules;
 pub mod scan;
 pub(crate) mod trailer;
 
+pub use attention::{Attention, Operation, Outcome, of_record};
 pub use create::{CreateOptions, CreateReport, DEFAULT_COMPRESSION_LEVEL, create};
 pub use error::PackError;
-pub use inspect::{inspect, list_payload_paths, verify};
+pub use inspect::{
+    InspectReport, inspect, inspect_full, inspect_report, list_payload_paths, verify,
+};
 pub use integrity::{
     IntegrityProblem, UnverifiableReason, VerifyOutcome, VerifyReport, verify_archive,
 };
@@ -84,6 +98,7 @@ pub use manifest::{
     CacheRecord, DigestAlgorithm, KeptOverSecret, MANIFEST_NAME, Manifest, PACK_FORMAT_VERSION,
     SkipRecord, SpecialKind, SpecialRecord, Stats, SymlinkRecord, WorktreeOrigin, WorktreeRecord,
 };
+pub use record::{PackRecord, TrailerState, TrailerSummary};
 pub use restore::{HardLinkRecord, RestoreOptions, RestoreReport, WorktreeConflict, restore};
 pub use rules::{DEFAULT_CACHE_DIRS, DEFAULT_KEEP, DEFAULT_SECRET_GLOBS, PackRules, RuleOverrides};
 pub use scan::{EntryClass, FileId, Scan, scan, scan_with};

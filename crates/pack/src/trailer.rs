@@ -37,6 +37,18 @@ pub(crate) const TRAILER_NAME: &str = "pack.trailer.toml";
 /// process allocates.
 pub(crate) const MAX_TRAILER_BYTES: u64 = 1024 * 1024 * 1024;
 
+/// How much trailer a reader that only wants the summary will take into memory.
+///
+/// Verification needs the whole trailer — every entry's digest is what it
+/// checks — so it gets [`MAX_TRAILER_BYTES`]. `restore` and `inspect` want only
+/// what the pack run recorded (what was written, what was dropped) and skip the
+/// entry list, which is where the size is. They run on every archive that
+/// arrives, often on a machine about to write a whole project to disk, so they
+/// take a quarter of the memory: 256 MiB is still about a million entries' worth
+/// of trailer, past any real project. A trailer over it is reported as
+/// unreadable rather than silently trusted or silently skipped.
+pub(crate) const MAX_TRAILER_SUMMARY_BYTES: u64 = 256 * 1024 * 1024;
+
 /// What the writer recorded about one payload entry.
 ///
 /// Each kind carries only the fields that mean something for it, so a record
@@ -82,6 +94,7 @@ impl TrailerEntry {
 /// is: the payload is missing it, and the record says why.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "cause", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum DropCause {
     /// The path no longer exists.
     Vanished,

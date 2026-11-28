@@ -132,7 +132,8 @@ truncation, corruption or a content mismatch. `inspect` reads only the manifest
 at the head of the archive, so it does **not** establish integrity: a truncated
 archive whose first entry survived inspects as fine. An archive written before
 digests existed has nothing to check against; `verify` reports it as
-`unverifiable`, which is neither a pass nor a failure (exit 0), and such an
+`unverifiable`, which is neither a pass nor a failure (exit 0, or 3 with
+`--exit-code`), and such an
 archive still inspects and restores as before.
 
 `create --dry-run` reports what would travel; `restore --dry-run` reports what
@@ -143,6 +144,47 @@ symlinks land dangling, which worktree pointers get rewritten.
 **overwrites without wiping**: pack entries replace their counterparts, and files
 already there that the pack does not carry are left alone. A restored backup can
 therefore end up dirtier than the machine the pack came from.
+
+### Using it from a script
+
+`create`, `inspect`, `restore` and `verify` take two flags for a caller that is
+not a person:
+
+```sh
+lds pack create --root "$HOME/proj" -o p.pack --json --exit-code
+lds pack verify p.pack --exit-code
+lds pack inspect p.pack --exit-code     # reads the whole archive, not just the head
+```
+
+`--json` prints one JSON document on stdout and nothing else — the same fields
+the MCP tools return (`pack_create`, `pack_restore`, `pack_inspect`,
+`pack_verify`; the tools' output schemas list them). Errors still go to stderr.
+Every document has `needs_attention`, true when its `attention` list is not
+empty (and for a `verify` that found the archive damaged); each item there is tagged by `kind` (`secret_not_carried`,
+`outside_symlink`, `dropped_during_pack`, `dangling_symlink`, `unverifiable`, …).
+
+`--exit-code` makes the exit status say how the run went:
+
+| code | meaning |
+|---|---|
+| 0 | success, nothing needs attention |
+| 1 | failure — an error, or `verify` found the archive damaged |
+| 2 | usage error (a flag or argument that does not exist) |
+| 3 | success, with items needing attention — only with `--exit-code` |
+
+Without `--exit-code` a run that succeeds exits 0 whether or not it has items to
+look at, as it always did. An archive with nothing to check it against (written
+before digests existed) is "needs attention" for `verify --exit-code`: exit 3.
+
+`inspect` normally reads only the manifest at the head of the archive, which
+cannot show what the archive's trailer records — paths that vanished while the
+pack ran. `inspect --exit-code` therefore reads the whole archive (as `--files`
+does), so those count; the path list is still only printed with `--files`. In
+`inspect --json`, `trailer` says whether the trailer was `read`, `not_read`,
+`absent` or `unreadable` (there, but broken — which is itself an attention item),
+and `attention_complete` is `false` when it was not read. `written` there is the
+trailer's count of what went into the payload, next to `stats`, the manifest's
+plan; it is null unless the trailer was read.
 
 ### What is not packed
 

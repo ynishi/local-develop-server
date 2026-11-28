@@ -10,7 +10,13 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use lds_core::config::{Config, tilde_expand};
-use lds_pack::{CreateOptions, Manifest, PackRules, RestoreOptions, RestoreReport, RuleOverrides};
+use lds_pack::{
+    Attention, CreateOptions, Manifest, Outcome, PackRules, RestoreOptions, RestoreReport,
+};
+
+use crate::pack_report::{
+    CreateOutput, InspectOutput, RestoreOutput, VerifyOutput, overrides_from_config,
+};
 
 // ---------------------------------------------------------------------------
 // CLI structure
@@ -55,6 +61,13 @@ pub enum PackAction {
         /// Report what would be packed and skipped, without writing an archive.
         #[arg(long)]
         dry_run: bool,
+        /// Print one JSON document (the same fields the MCP tool returns)
+        /// instead of text.
+        #[arg(long)]
+        json: bool,
+        /// Exit 3 when the pack succeeded but has items needing attention.
+        #[arg(long)]
+        exit_code: bool,
     },
     /// Restore a pack into a directory.
     Restore {
@@ -70,6 +83,13 @@ pub enum PackAction {
         /// Report what the restore would do here, without writing anything.
         #[arg(long)]
         dry_run: bool,
+        /// Print one JSON document (the same fields the MCP tool returns)
+        /// instead of text.
+        #[arg(long)]
+        json: bool,
+        /// Exit 3 when the restore succeeded but has items needing attention.
+        #[arg(long)]
+        exit_code: bool,
     },
     /// Show what a pack contains without unpacking it.
     ///
@@ -80,6 +100,14 @@ pub enum PackAction {
         /// Also list every packed path (reads the whole archive).
         #[arg(long)]
         files: bool,
+        /// Print one JSON document (the same fields the MCP tool returns)
+        /// instead of text.
+        #[arg(long)]
+        json: bool,
+        /// Exit 3 when the archive has items needing attention. Reads the whole
+        /// archive, as `--files` does, so the items its trailer records count.
+        #[arg(long)]
+        exit_code: bool,
     },
     /// Check a pack against the digests it carries.
     ///
@@ -89,6 +117,14 @@ pub enum PackAction {
     Verify {
         /// Archive to verify.
         archive: String,
+        /// Print one JSON document (the same fields the MCP tool returns)
+        /// instead of text.
+        #[arg(long)]
+        json: bool,
+        /// Exit 3 when the archive is intact but has items needing attention,
+        /// which includes an archive with nothing to check it against.
+        #[arg(long)]
+        exit_code: bool,
     },
 }
 
@@ -114,16 +150,54 @@ pub enum RecipeDirAction {
 
 /// Execute the CLI subcommand parsed from `std::env::args`.
 ///
+/// # Returns
+///
+/// The process exit code the run asks for, which `main()` exits with when it is
+/// not zero. It is non-zero only when a `--exit-code` flag was given and the run
+/// succeeded with items needing attention (see [`exit_code`]).
+///
 /// # Errors
 ///
 /// Returns an `anyhow::Error` on any I/O or config error; `main()` prints the
 /// message to stderr and exits with code 1.
-pub fn run() -> Result<()> {
+pub fn run() -> Result<u8> {
     let cli = Cli::parse();
     match cli.command {
-        Commands::RecipeDir { action } => handle_recipe_dir(action),
+        Commands::RecipeDir { action } => handle_recipe_dir(action).map(|()| 0),
         Commands::Pack { action } => handle_pack(action),
     }
+}
+
+/// The exit code a finished run asks for.
+///
+/// The one place an [`Outcome`] becomes a number:
+///
+/// | outcome | `--exit-code` | code |
+/// |---|---|---|
+/// | success | either | 0 |
+/// | attention | not given | 0 |
+/// | attention | given | 3 |
+/// | failure | either | 1 |
+///
+/// 2 is clap's own, for a usage error, and never comes from here. Without the
+/// flag a run that succeeded exits 0 even with items to look at, which is what
+/// it did before the flag existed.
+fn exit_code(outcome: Outcome, flag: bool) -> u8 {
+    match outcome {
+        Outcome::Success => 0,
+        Outcome::Attention if flag => 3,
+        Outcome::Attention => 0,
+        Outcome::Failure => 1,
+    }
+}
+
+/// Print a value as one pretty JSON document on stdout, and nothing else.
+fn print_json<T: serde::Serialize>(value: &T) -> Result<()> {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(value).context("failed to serialize the result")?
+    );
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -190,22 +264,52 @@ fn cmd_list() -> Result<()> {
 // ---------------------------------------------------------------------------
 
 /// Handle `pack create|restore|inspect|verify`.
-fn handle_pack(action: PackAction) -> Result<()> {
+///
+/// Returns the exit code the run asks for; see [`exit_code`].
+fn handle_pack(action: PackAction) -> Result<u8> {
     match action {
         PackAction::Create {
             root,
             out,
             level,
             dry_run,
-        } => cmd_pack_create(root, out, level, dry_run),
+            json,
+            exit_code: flag,
+        } => cmd_pack_create(root, out, level, dry_run, Format::of(json), flag),
         PackAction::Restore {
             archive,
             into,
             force,
             dry_run,
-        } => cmd_pack_restore(&archive, into, force, dry_run),
-        PackAction::Inspect { archive, files } => cmd_pack_inspect(&archive, files),
-        PackAction::Verify { archive } => cmd_pack_verify(&archive),
+            json,
+            exit_code: flag,
+        } => cmd_pack_restore(&archive, into, force, dry_run, Format::of(json), flag),
+        PackAction::Inspect {
+            archive,
+            files,
+            json,
+            exit_code: flag,
+        } => cmd_pack_inspect(&archive, files, Format::of(json), flag),
+        PackAction::Verify {
+            archive,
+            json,
+            exit_code: flag,
+        } => cmd_pack_verify(&archive, Format::of(json), flag),
+    }
+}
+
+/// How a pack command reports its result on stdout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Format {
+    /// Lines for a person.
+    Text,
+    /// One JSON document, and nothing else.
+    Json,
+}
+
+impl Format {
+    fn of(json: bool) -> Self {
+        if json { Self::Json } else { Self::Text }
     }
 }
 
@@ -215,7 +319,9 @@ fn cmd_pack_create(
     out: Option<String>,
     level: i32,
     dry_run: bool,
-) -> Result<()> {
+    format: Format,
+    exit_flag: bool,
+) -> Result<u8> {
     let root = match root {
         Some(raw) => resolve_arg_path(&raw)?,
         None => std::env::current_dir().context("failed to read current directory")?,
@@ -235,6 +341,11 @@ fn cmd_pack_create(
     opts.dry_run = dry_run;
 
     let report = lds_pack::create(&opts).context("failed to create pack")?;
+    let code = exit_code(report.outcome(), exit_flag);
+    if format == Format::Json {
+        print_json(&CreateOutput::from(&report))?;
+        return Ok(code);
+    }
     let m = &report.manifest;
 
     if report.dry_run {
@@ -278,7 +389,7 @@ fn cmd_pack_create(
             println!("  {}  ({})", d.path, d.cause.describe());
         }
     }
-    Ok(())
+    Ok(code)
 }
 
 /// Build classification rules from `[pack]` in `~/.config/lds/config.toml`.
@@ -287,18 +398,19 @@ fn cmd_pack_create(
 /// hard error rather than a warning: silently dropping it would leave the
 /// operator believing a file is excluded when it is not.
 fn pack_rules_from_config() -> Result<PackRules> {
-    let cfg = Config::load_or_default();
-    let overrides = RuleOverrides {
-        secret_globs: cfg.pack.secret_globs.clone(),
-        cache_dirs: cfg.pack.cache_dirs.clone(),
-        keep: cfg.pack.keep.clone(),
-        no_link_report: cfg.pack.no_link_report.clone(),
-    };
+    let overrides = overrides_from_config(&Config::load_or_default());
     PackRules::new(&overrides).context("invalid [pack] configuration in config.toml")
 }
 
 /// `pack restore`: unpack, repair worktree pointers, report what needs attention.
-fn cmd_pack_restore(archive: &str, into: Option<String>, force: bool, dry_run: bool) -> Result<()> {
+fn cmd_pack_restore(
+    archive: &str,
+    into: Option<String>,
+    force: bool,
+    dry_run: bool,
+    format: Format,
+    exit_flag: bool,
+) -> Result<u8> {
     let archive = resolve_arg_path(archive)?;
 
     let dest = match into {
@@ -319,6 +431,11 @@ fn cmd_pack_restore(archive: &str, into: Option<String>, force: bool, dry_run: b
         dry_run,
     };
     let report = lds_pack::restore(&opts).context("failed to restore pack")?;
+    let code = exit_code(report.outcome(), exit_flag);
+    if format == Format::Json {
+        print_json(&RestoreOutput::from(&report))?;
+        return Ok(code);
+    }
 
     if report.dry_run {
         println!(
@@ -356,14 +473,25 @@ fn cmd_pack_restore(archive: &str, into: Option<String>, force: bool, dry_run: b
     }
 
     print_restore_attention(&report);
-    Ok(())
+    Ok(code)
 }
 
 /// `pack inspect`: read the manifest, optionally list every packed path.
-fn cmd_pack_inspect(archive: &str, files: bool) -> Result<()> {
+///
+/// `--exit-code` reads the whole archive too, with or without `--files`: the
+/// items the trailer records (paths dropped while the pack ran) are only known
+/// from the end of the archive, and an exit status that ignored them because
+/// nobody looked would call a pack with lost paths a clean one.
+fn cmd_pack_inspect(archive: &str, files: bool, format: Format, exit_flag: bool) -> Result<u8> {
     let archive = resolve_arg_path(archive)?;
-    let m = lds_pack::inspect(&archive)
+    let report = lds_pack::inspect_report(&archive, files || exit_flag)
         .with_context(|| format!("failed to read {}", archive.display()))?;
+    let code = exit_code(report.outcome(), exit_flag);
+    if format == Format::Json {
+        print_json(&InspectOutput::from_report(&report, files))?;
+        return Ok(code);
+    }
+    let m = &report.record.head;
 
     println!("archive: {}", archive.display());
     println!("  project     {}", m.project_name);
@@ -381,30 +509,43 @@ fn cmd_pack_inspect(archive: &str, files: bool) -> Result<()> {
     // health, and it is only the head of the archive.
     println!("  integrity   not checked — run `lds pack verify`");
 
-    print_manifest_notes(&m);
+    print_manifest_notes(m);
+    print_dropped_during_pack(&report.attention);
 
     if files {
         println!();
-        for path in lds_pack::list_payload_paths(&archive).context("failed to list payload")? {
+        for path in report.files.iter().flatten() {
             println!("{path}");
         }
     }
 
-    Ok(())
+    Ok(code)
 }
 
 /// `pack verify`: read the whole archive and check it against its own digests.
 ///
 /// The verdict is printed before the exit status is decided, so a failing run
 /// still says what failed. A damaged archive is exit 1, like every other
-/// failure here; an archive with nothing to check against is exit 0, because
-/// nothing is known to be wrong with it.
-fn cmd_pack_verify(archive: &str) -> Result<()> {
+/// failure here; an archive with nothing to check against is exit 0 — unless
+/// `--exit-code` asks for it to be called out, since nothing is known to be
+/// wrong with it but nothing is known to be right either.
+fn cmd_pack_verify(archive: &str, format: Format, exit_flag: bool) -> Result<u8> {
     use lds_pack::{UnverifiableReason, VerifyOutcome};
 
     let archive = resolve_arg_path(archive)?;
     let report = lds_pack::verify_archive(&archive)
         .with_context(|| format!("failed to verify {}", archive.display()))?;
+
+    if format == Format::Json {
+        print_json(&VerifyOutput::from_report(
+            &archive.display().to_string(),
+            &report,
+        ))?;
+        if report.is_failure() {
+            anyhow::bail!("{} failed verification", archive.display());
+        }
+        return Ok(exit_code(report.outcome(), exit_flag));
+    }
 
     println!("archive: {}", archive.display());
     match &report.outcome {
@@ -429,10 +570,50 @@ fn cmd_pack_verify(archive: &str) -> Result<()> {
         }
     }
 
+    print_dropped_during_pack(&report.attention);
+
     if report.is_failure() {
         anyhow::bail!("{} failed verification", archive.display());
     }
-    Ok(())
+    Ok(exit_code(report.outcome(), exit_flag))
+}
+
+/// Print the paths an archive's trailer says were lost while it was packed.
+///
+/// Prints nothing for an archive without any, which includes every archive
+/// written before trailers and every report that did not read the trailer.
+fn print_dropped_during_pack(attention: &[Attention]) {
+    let dropped = dropped_during_pack(attention);
+    if !dropped.is_empty() {
+        println!("\nnot packed — changed before it could be read:");
+        for (path, cause) in dropped {
+            println!("  {path}  ({})", cause.describe());
+        }
+    }
+    if let Some(detail) = trailer_unreadable(attention) {
+        println!(
+            "\nthe archive's trailer could not be read ({detail}); paths lost while packing are unknown"
+        );
+    }
+}
+
+/// The paths a trailer says were lost while packing, with why.
+fn dropped_during_pack(attention: &[Attention]) -> Vec<(&String, &lds_pack::DropCause)> {
+    attention
+        .iter()
+        .filter_map(|a| match a {
+            Attention::DroppedDuringPack { path, cause } => Some((path, cause)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Why the archive's trailer could not be understood, if that is on the list.
+fn trailer_unreadable(attention: &[Attention]) -> Option<&str> {
+    attention.iter().find_map(|a| match a {
+        Attention::TrailerUnreadable { detail } => Some(detail.as_str()),
+        _ => None,
+    })
 }
 
 /// Print the parts of a manifest an operator has to act on.
@@ -630,6 +811,23 @@ fn print_restore_attention(report: &RestoreReport) {
             println!("    {}", s.path);
         }
     }
+
+    let dropped = dropped_during_pack(&report.attention);
+    if !dropped.is_empty() {
+        println!(
+            "  {} path(s) changed before they could be read when the pack was made:",
+            dropped.len()
+        );
+        for (path, cause) in dropped {
+            println!("    {path}  ({})", cause.describe());
+        }
+    }
+
+    if let Some(detail) = trailer_unreadable(&report.attention) {
+        println!(
+            "  the pack's trailer could not be read ({detail}); paths lost when it was made are unknown"
+        );
+    }
 }
 
 /// Expand a tilde and make the path absolute.
@@ -691,4 +889,38 @@ fn cmd_remove(raw: &str) -> Result<()> {
 
     println!("removed: {}", target.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every outcome, with and without `--exit-code`: the default stays what it
+    /// was (0 for anything that succeeded), the flag adds 3 for attention, and a
+    /// failure is 1 either way.
+    #[test]
+    fn test_exit_code_table() {
+        let table = [
+            (Outcome::Success, false, 0),
+            (Outcome::Success, true, 0),
+            (Outcome::Attention, false, 0),
+            (Outcome::Attention, true, 3),
+            (Outcome::Failure, false, 1),
+            (Outcome::Failure, true, 1),
+        ];
+        for (outcome, flag, expected) in table {
+            assert_eq!(exit_code(outcome, flag), expected, "{outcome:?} {flag}");
+        }
+    }
+
+    /// The numbers 2 and 3 stay apart: 2 is clap's usage error and never comes
+    /// from a finished run.
+    #[test]
+    fn test_no_outcome_maps_to_the_usage_code() {
+        for outcome in [Outcome::Success, Outcome::Attention, Outcome::Failure] {
+            for flag in [false, true] {
+                assert_ne!(exit_code(outcome, flag), 2);
+            }
+        }
+    }
 }

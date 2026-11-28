@@ -32,10 +32,12 @@ use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
+use crate::attention::{self, Attention, Operation, Outcome};
 use crate::create::PAYLOAD_PREFIX;
 use crate::error::PackError;
 use crate::inspect::{ensure_supported, read_head};
 use crate::manifest::{DigestAlgorithm, Manifest};
+use crate::record::{PackRecord, TrailerState, TrailerSummary};
 use crate::restore::{EntryPlan, entry_plan};
 use crate::trailer::{self, MAX_TRAILER_BYTES, TRAILER_NAME, Trailer, TrailerEntry};
 
@@ -53,9 +55,32 @@ pub struct VerifyReport {
     pub manifest: Option<Manifest>,
     /// What the check concluded.
     pub outcome: VerifyOutcome,
+    /// What needs a person's attention, beyond the verdict.
+    ///
+    /// An archive that cannot be checked says so here
+    /// ([`Attention::Unverifiable`]), and one whose trailer was read lists the
+    /// paths that vanished while it was being packed: both are things a
+    /// "verified" or "unverifiable" verdict alone would not make visible.
+    /// Empty when `manifest` is `None`, since there is then nothing to read it
+    /// from.
+    pub attention: Vec<Attention>,
 }
 
 impl VerifyReport {
+    /// How the check ended, for a caller that branches on three results.
+    ///
+    /// [`Outcome::Failure`] only for [`VerifyOutcome::Failed`]; otherwise
+    /// [`Outcome::Attention`] when [`Self::attention`] has anything in it. An
+    /// archive with nothing to check against is therefore `Attention`, never
+    /// `Success` and never `Failure`.
+    pub fn outcome(&self) -> Outcome {
+        if self.is_failure() {
+            Outcome::Failure
+        } else {
+            Outcome::from_attention(&self.attention)
+        }
+    }
+
     /// Whether the archive is demonstrably broken.
     ///
     /// Only [`VerifyOutcome::Failed`] counts. An archive with nothing to check
@@ -99,7 +124,11 @@ pub enum UnverifiableReason {
 ///
 /// Every variant is a fact about the archive, not an error of the check itself,
 /// so a caller can list them for a person or branch on them.
+///
+/// Non-exhaustive: a later check adds a problem, and a caller outside this crate
+/// needs a catch-all arm so that a problem it has no name for still counts.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum IntegrityProblem {
     /// The compressed stream or the tar framing could not be read to its end:
     /// truncation, a flipped bit caught by the zstd frame checksum, a damaged
@@ -266,6 +295,7 @@ pub fn verify_archive(archive: &Path) -> Result<VerifyReport, PackError> {
                     outcome: VerifyOutcome::Failed(vec![IntegrityProblem::Unreadable {
                         detail: format!("reading the manifest: {e}"),
                     }]),
+                    attention: Vec::new(),
                 });
             }
             Err(e) => return Err(e),
@@ -291,11 +321,22 @@ pub fn verify_archive(archive: &Path) -> Result<VerifyReport, PackError> {
     let mut decoder = tar.into_inner();
     match count_nonzero_to_end(&mut decoder) {
         Err(e) => {
-            return Ok(failed(
+            // The tar stream was read to its end, so the trailer was seen: what
+            // it says about paths dropped while packing still belongs on the
+            // attention list, even though the archive fails.
+            let trailer = observed
+                .trailer
+                .take()
+                .and_then(|raw| parse_trailer(raw).ok())
+                .map_or(TrailerState::NotRead, |t| {
+                    TrailerState::Read(TrailerSummary::from(&t))
+                });
+            return Ok(report_for(
                 manifest,
-                vec![IntegrityProblem::Unreadable {
+                VerifyOutcome::Failed(vec![IntegrityProblem::Unreadable {
                     detail: e.to_string(),
-                }],
+                }]),
+                trailer,
             ));
         }
         Ok(0) => {}
@@ -303,49 +344,83 @@ pub fn verify_archive(archive: &Path) -> Result<VerifyReport, PackError> {
     }
 
     // The stream is whole. Only now is the absence of a record meaningful.
-    let outcome = match (manifest.digest, observed.trailer.take()) {
-        (None, None) => VerifyOutcome::Unverifiable(UnverifiableReason::NoDigest),
-        (Some(DigestAlgorithm::Unknown), _) => {
-            VerifyOutcome::Unverifiable(UnverifiableReason::UnknownDigest)
-        }
-        (None, Some(_)) => VerifyOutcome::Failed(vec![IntegrityProblem::TrailerWithoutDigest]),
-        (Some(DigestAlgorithm::Sha256), None) => {
-            VerifyOutcome::Failed(vec![IntegrityProblem::TrailerMissing])
-        }
-        (Some(DigestAlgorithm::Sha256), Some(raw)) => {
-            match parse_trailer(raw) {
-                Ok(trailer) => {
-                    let problems = compare(&head.text, &trailer, &observed);
-                    if problems.is_empty() {
-                        VerifyOutcome::Verified {
-                            entries: trailer.entries.len() as u64,
-                        }
-                    } else {
-                        VerifyOutcome::Failed(problems)
+    //
+    // Alongside the verdict goes what was seen of the trailer, because the
+    // attention list is built from it: a trailer that was understood can say
+    // that paths vanished while the archive was written.
+    let (outcome, trailer_state) = match (manifest.digest, observed.trailer.take()) {
+        (None, None) => (
+            VerifyOutcome::Unverifiable(UnverifiableReason::NoDigest),
+            TrailerState::Absent,
+        ),
+        (Some(DigestAlgorithm::Unknown), raw) => (
+            VerifyOutcome::Unverifiable(UnverifiableReason::UnknownDigest),
+            // Present but written in a format this build cannot interpret.
+            if raw.is_some() {
+                TrailerState::NotRead
+            } else {
+                TrailerState::Absent
+            },
+        ),
+        (None, Some(_)) => (
+            VerifyOutcome::Failed(vec![IntegrityProblem::TrailerWithoutDigest]),
+            TrailerState::NotRead,
+        ),
+        (Some(DigestAlgorithm::Sha256), None) => (
+            VerifyOutcome::Failed(vec![IntegrityProblem::TrailerMissing]),
+            TrailerState::Absent,
+        ),
+        (Some(DigestAlgorithm::Sha256), Some(raw)) => match parse_trailer(raw) {
+            Ok(trailer) => {
+                let problems = compare(&head.text, &trailer, &observed);
+                let outcome = if problems.is_empty() {
+                    VerifyOutcome::Verified {
+                        entries: trailer.entries.len() as u64,
                     }
-                }
-                Err(problem) => {
-                    // Without a trailer there is nothing to compare, but the
-                    // framing problems are still facts about the archive.
-                    let mut problems = vec![problem];
-                    problems.extend(observed.after_trailer_problems());
+                } else {
                     VerifyOutcome::Failed(problems)
-                }
+                };
+                (outcome, TrailerState::Read(TrailerSummary::from(&trailer)))
             }
-        }
+            Err(problem) => {
+                // Without a trailer there is nothing to compare, but the
+                // framing problems are still facts about the archive.
+                let mut problems = vec![problem];
+                problems.extend(observed.after_trailer_problems());
+                (VerifyOutcome::Failed(problems), TrailerState::NotRead)
+            }
+        },
     };
 
-    Ok(VerifyReport {
-        manifest: Some(manifest),
+    Ok(report_for(manifest, outcome, trailer_state))
+}
+
+/// Assemble a report, deriving its attention list from the verdict and the
+/// trailer that was read.
+fn report_for(manifest: Manifest, outcome: VerifyOutcome, trailer: TrailerState) -> VerifyReport {
+    let record = PackRecord {
+        head: manifest,
+        trailer,
+    };
+    let mut attention = Vec::new();
+    if let VerifyOutcome::Unverifiable(reason) = &outcome {
+        attention.push(Attention::Unverifiable { reason: *reason });
+    }
+    attention.extend(attention::of_record(&record, Operation::Verify));
+    VerifyReport {
+        manifest: Some(record.head),
         outcome,
-    })
+        attention,
+    }
 }
 
 fn failed(manifest: Manifest, problems: Vec<IntegrityProblem>) -> VerifyReport {
-    VerifyReport {
-        manifest: Some(manifest),
-        outcome: VerifyOutcome::Failed(problems),
-    }
+    // The stream broke before the trailer: nothing of it was read.
+    report_for(
+        manifest,
+        VerifyOutcome::Failed(problems),
+        TrailerState::NotRead,
+    )
 }
 
 /// The four bytes every zstd frame begins with.
@@ -978,6 +1053,114 @@ mod tests {
         );
 
         assert_eq!(outcome(&out), VerifyOutcome::Verified { entries: 1 });
+    }
+
+    /// A verified archive with nothing to look at is a plain success.
+    #[test]
+    fn test_clean_verified_archive_is_success() {
+        let dir = TempDir::new().expect("tempdir");
+        let out = packed(dir.path());
+
+        let report = verify_archive(&out).expect("verify");
+        assert!(report.attention.is_empty(), "{:?}", report.attention);
+        assert_eq!(report.outcome(), Outcome::Success);
+    }
+
+    /// Verified is not the same as nothing to attend to: the trailer's list of
+    /// paths that vanished while packing shows up beside a passing verdict.
+    #[test]
+    fn test_verified_archive_still_lists_dropped_paths() {
+        let dir = TempDir::new().expect("tempdir");
+        let out = dir.path().join("dropped.pack");
+        let manifest = manifest_with(Some(DigestAlgorithm::Sha256))
+            .to_toml()
+            .expect("toml");
+        let files: &[(&str, &[u8])] = &[("a.txt", b"hello")];
+        let mut trailer = trailer_for(&manifest, files);
+        trailer.dropped_during_pack = vec![crate::trailer::DroppedRecord {
+            path: "gone.txt".to_string(),
+            cause: crate::trailer::DropCause::Vanished,
+        }];
+        hand_built(
+            &out,
+            &manifest,
+            files,
+            Some(&trailer.to_toml().expect("toml")),
+        );
+
+        let report = verify_archive(&out).expect("verify");
+        assert_eq!(report.outcome, VerifyOutcome::Verified { entries: 1 });
+        assert_eq!(
+            report.attention,
+            vec![Attention::DroppedDuringPack {
+                path: "gone.txt".to_string(),
+                cause: crate::trailer::DropCause::Vanished,
+            }],
+            "verify gets the trailer's dropped items and nothing else"
+        );
+        assert_eq!(report.outcome(), Outcome::Attention);
+    }
+
+    /// An archive with nothing to check against is attention — not success, and
+    /// not failure — whichever way it cannot be checked.
+    #[test]
+    fn test_unverifiable_archive_is_attention() {
+        let dir = TempDir::new().expect("tempdir");
+        let old = dir.path().join("old.pack");
+        hand_built(
+            &old,
+            &manifest_with(None).to_toml().expect("toml"),
+            &[("a.txt", b"hello")],
+            None,
+        );
+        let report = verify_archive(&old).expect("verify");
+        assert_eq!(
+            report.attention,
+            vec![Attention::Unverifiable {
+                reason: UnverifiableReason::NoDigest
+            }]
+        );
+        assert_eq!(report.outcome(), Outcome::Attention);
+
+        let future = dir.path().join("future.pack");
+        let manifest = format!(
+            "digest = \"blake3\"\n{}",
+            manifest_with(None).to_toml().expect("toml")
+        );
+        hand_built(&future, &manifest, &[("a.txt", b"hello")], None);
+        let report = verify_archive(&future).expect("verify");
+        assert_eq!(
+            report.attention,
+            vec![Attention::Unverifiable {
+                reason: UnverifiableReason::UnknownDigest
+            }]
+        );
+        assert_eq!(report.outcome(), Outcome::Attention);
+    }
+
+    /// A broken archive is a failure, whatever else is on the attention list,
+    /// and one too damaged to read its manifest has no list at all.
+    #[test]
+    fn test_failed_archive_is_failure() {
+        let dir = TempDir::new().expect("tempdir");
+        let out = packed(dir.path());
+        let mut bytes = fs::read(&out).expect("read");
+        let cut = bytes.len() / 2;
+        bytes.truncate(cut);
+        fs::write(&out, &bytes).expect("write");
+
+        let report = verify_archive(&out).expect("verify");
+        assert!(report.is_failure());
+        assert_eq!(report.outcome(), Outcome::Failure);
+
+        let tiny = dir.path().join("tiny.pack");
+        let mut bytes = fs::read(&out).expect("read");
+        bytes.truncate(8);
+        fs::write(&tiny, &bytes).expect("write");
+        let report = verify_archive(&tiny).expect("verify");
+        assert!(report.manifest.is_none());
+        assert!(report.attention.is_empty());
+        assert_eq!(report.outcome(), Outcome::Failure);
     }
 
     /// A file whose content differs from the trailer's digest is named.

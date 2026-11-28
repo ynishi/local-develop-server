@@ -16,8 +16,25 @@ All notable changes to this project will be documented in this file.
   `pack inspect` reads only the manifest and now says it does not check
   integrity. `PACK_FORMAT_VERSION` stays 2: older readers skip the trailer and
   ignore the new manifest `digest` key (#4)
+- `lds pack create`, `restore`, `inspect` and `verify` take `--json`, which
+  prints one JSON document with the same fields the MCP tools return, and
+  `--exit-code`, which exits 3 when the run succeeded but has items needing
+  attention (a secret that was not carried, a link that leaves the project, a
+  path that vanished while packing, an archive that cannot be verified, ...).
+  Every result now carries `needs_attention` and an `attention` list, each item
+  tagged by `kind`. Without the flags nothing changes: text output, and exit 0
+  for any run that succeeded. `inspect --exit-code` reads the whole archive so
+  the trailer's items count; `inspect --json` says in `trailer` and
+  `attention_complete` whether it did (#4)
 
 ### Changed
+
+- The `pack_create`, `pack_restore` and `pack_inspect` MCP tools now return
+  structured content with an output schema, as `pack_verify` does, in place of
+  a hand-written key list in the description. The text content is the same
+  fields, now as compact JSON; each result gains `needs_attention` and
+  `attention` (and `pack_inspect` also `digest`, `trailer` and
+  `attention_complete`), and every existing key keeps its name and shape (#4)
 
 ### Deprecated
 

@@ -828,14 +828,8 @@ struct PackVerifyReq {
 /// dropped: an operator who mistyped a pattern would otherwise believe a file
 /// is excluded when it is not.
 fn pack_rules() -> Result<lds_pack::PackRules, McpError> {
-    let cfg = Config::load_or_default();
-    lds_pack::PackRules::new(&lds_pack::RuleOverrides {
-        secret_globs: cfg.pack.secret_globs.clone(),
-        cache_dirs: cfg.pack.cache_dirs.clone(),
-        keep: cfg.pack.keep.clone(),
-        no_link_report: cfg.pack.no_link_report.clone(),
-    })
-    .map_err(|e| McpError::invalid_params(e.to_string(), None))
+    let overrides = pack_report::overrides_from_config(&Config::load_or_default());
+    lds_pack::PackRules::new(&overrides).map_err(|e| McpError::invalid_params(e.to_string(), None))
 }
 
 /// Shared factory for the "no session active" MCP error.
@@ -2456,16 +2450,16 @@ past the secret rules. Sockets, fifos and devices are never opened and are skipp
 socket (or sits behind a directory that was replaced) while the pack was running is listed in \
 `dropped_during_pack` with what was found, and is not counted in `stats`. Set `dry_run` to classify and report without writing \
 anything. \
-Returns JSON {out_path, dry_run, stats, skipped_secret, skipped_cache, skipped_noise, \
-skipped_special, dropped_during_pack, symlinks, \
-worktrees, worktree_of, no_link_report_applied, kept_over_secret}. Nothing is dropped without a \
+Fields: see the output schema. Nothing is dropped without a \
 record: `skipped_noise` accounts even for `.DS_Store`, so a path present in the source tree and \
-absent from the payload can always be explained by one of these lists."
+absent from the payload can always be explained by one of these lists. `needs_attention` is the \
+single flag to branch on, true when `attention` — secrets not carried, links that leave the \
+project, worktrees packed separately, paths dropped while packing — is not empty."
     )]
     async fn pack_create(
         &self,
         Parameters(req): Parameters<PackCreateReq>,
-    ) -> Result<CallToolResult, McpError> {
+    ) -> Result<Json<pack_report::CreateOutput>, McpError> {
         let root = match req.root {
             Some(r) => PathBuf::from(r),
             None => {
@@ -2492,23 +2486,7 @@ absent from the payload can always be explained by one of these lists."
             .map_err(|e| McpError::internal_error(format!("pack task failed: {e}"), None))?
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
 
-        let m = &report.manifest;
-        json_result(&serde_json::json!({
-            "out_path": report.out_path.display().to_string(),
-            "dry_run": report.dry_run,
-            "compressed_bytes": report.compressed_bytes,
-            "stats": report.written,
-            "skipped_secret": m.skipped_secret,
-            "skipped_cache": m.skipped_cache,
-            "skipped_noise": m.skipped_noise,
-            "skipped_special": m.skipped_special,
-            "dropped_during_pack": report.dropped_during_pack,
-            "symlinks": m.symlinks,
-            "worktrees": m.worktrees,
-            "worktree_of": m.worktree_of,
-            "no_link_report_applied": m.no_link_report_applied,
-            "kept_over_secret": m.kept_over_secret,
-        }))
+        Ok(Json(pack_report::CreateOutput::from(&report)))
     }
 
     #[tool(
@@ -2533,20 +2511,17 @@ operator to run once they have looked at what the target is. Set `dry_run` to pr
 many entries would be written, which existing files would be replaced, which would remain \
 untouched, which symlinks would dangle here, which worktree pointers would be rewritten, and which \
 hard links would be left uncreated — an existing destination is not an error during a dry run, and \
-an archive a restore would refuse is refused here too. Returns JSON {dest, dry_run, \
-entries_written, destination_exists, would_overwrite, would_remain, rewritten_worktrees, \
-missing_worktrees, conflicting_worktrees, missing_worktree_parent, dangling_symlinks, \
-link_reports_suppressed, regenerable_caches, secrets_not_carried, hard_links_not_created, \
-needs_attention} — \
-`needs_attention` is the single flag to branch on, true when any of the report's follow-up lists is \
-non-empty. `link_reports_suppressed` is informational and does not set it: it names the \
+an archive a restore would refuse is refused here too. Fields: see the output schema. \
+`needs_attention` is the single flag to branch on, true when `attention` — the report's follow-up \
+items, plus any path the pack recorded as dropped while it was being written — is not empty. \
+`link_reports_suppressed` is informational and does not set it: it names the \
 `no_link_report` rules in force when the pack was written, so an empty `dangling_symlinks` is not \
 misread as \"every link here is fine\" when it means \"every link I was shown is fine\"."
     )]
     async fn pack_restore(
         &self,
         Parameters(req): Parameters<PackRestoreReq>,
-    ) -> Result<CallToolResult, McpError> {
+    ) -> Result<Json<pack_report::RestoreOutput>, McpError> {
         let opts = lds_pack::RestoreOptions {
             archive: PathBuf::from(req.archive),
             dest: PathBuf::from(req.into),
@@ -2559,24 +2534,7 @@ misread as \"every link here is fine\" when it means \"every link I was shown is
             .map_err(|e| McpError::internal_error(format!("pack task failed: {e}"), None))?
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
 
-        json_result(&serde_json::json!({
-            "dest": report.dest.display().to_string(),
-            "dry_run": report.dry_run,
-            "entries_written": report.entries_written,
-            "destination_exists": report.destination_exists,
-            "would_overwrite": report.would_overwrite,
-            "would_remain": report.would_remain,
-            "rewritten_worktrees": report.rewritten_worktrees,
-            "missing_worktrees": report.missing_worktrees,
-            "conflicting_worktrees": report.conflicting_worktrees,
-            "missing_worktree_parent": report.missing_worktree_parent,
-            "dangling_symlinks": report.dangling_symlinks,
-            "link_reports_suppressed": report.link_reports_suppressed,
-            "regenerable_caches": report.regenerable_caches,
-            "secrets_not_carried": report.secrets_not_carried,
-            "hard_links_not_created": report.hard_links_not_created,
-            "needs_attention": report.needs_attention(),
-        }))
+        Ok(Json(pack_report::RestoreOutput::from(&report)))
     }
 
     #[tool(
@@ -2588,52 +2546,29 @@ behind (secrets, caches) plus what needs attention on restore (symlinks, worktre
 pack has to be restored beside it. `no_link_report_applied` names the rules that kept some of the \
 project's links out of `symlinks`, and `kept_over_secret` any file a `keep` glob carried past the \
 secret rules. `skipped_special` lists the sockets, fifos and devices the pack left out, each with \
-its kind. Set `files` to also list every packed path, which does read the whole archive. \
-This reads only the manifest at the head of the archive and does NOT establish integrity: a \
+its kind. Set `files` to also list every packed path, which does read the whole archive and with it \
+the archive's trailer; without `files` the trailer is not read, `trailer` says `not_read`, and \
+`attention_complete` is false because `attention` leaves out the paths the pack dropped while it \
+ran. Fields: see the output schema. \
+This reads the archive's manifest and does NOT establish integrity: a \
 truncated or corrupted archive whose first entry survives inspects as fine. Use `pack_verify` to \
 check that the archive is intact."
     )]
     async fn pack_inspect(
         &self,
         Parameters(req): Parameters<PackInspectReq>,
-    ) -> Result<CallToolResult, McpError> {
+    ) -> Result<Json<pack_report::InspectOutput>, McpError> {
         let archive = PathBuf::from(req.archive);
         let want_files = req.files.unwrap_or(false);
 
-        let (manifest, files) = spawn_blocking(move || {
-            let manifest = lds_pack::inspect(&archive)?;
-            let files = if want_files {
-                Some(lds_pack::list_payload_paths(&archive)?)
-            } else {
-                None
-            };
-            Ok::<_, lds_pack::PackError>((manifest, files))
-        })
-        .await
-        .map_err(|e| McpError::internal_error(format!("pack task failed: {e}"), None))?
-        .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        let report = spawn_blocking(move || lds_pack::inspect_report(&archive, want_files))
+            .await
+            .map_err(|e| McpError::internal_error(format!("pack task failed: {e}"), None))?
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
 
-        let mut out = serde_json::json!({
-            "project_name": manifest.project_name,
-            "created_at": manifest.created_at,
-            "source_root": manifest.source_root,
-            "lds_version": manifest.lds_version,
-            "format_version": manifest.format_version,
-            "stats": manifest.stats,
-            "skipped_secret": manifest.skipped_secret,
-            "skipped_cache": manifest.skipped_cache,
-            "skipped_noise": manifest.skipped_noise,
-            "skipped_special": manifest.skipped_special,
-            "symlinks": manifest.symlinks,
-            "worktrees": manifest.worktrees,
-            "worktree_of": manifest.worktree_of,
-            "no_link_report_applied": manifest.no_link_report_applied,
-            "kept_over_secret": manifest.kept_over_secret,
-        });
-        if let Some(files) = files {
-            out["files"] = serde_json::json!(files);
-        }
-        json_result(&out)
+        Ok(Json(pack_report::InspectOutput::from_report(
+            &report, want_files,
+        )))
     }
 
     #[tool(
@@ -3333,6 +3268,7 @@ if it is what you expect.
 | `kept_over_secret` | inspect / create | files a `keep` glob carried past a secret rule — the only way a secret-matching file is inside the archive |
 | `skipped_special[]` | inspect / create | sockets, fifos and devices that were not packed, each with its `kind`; nothing to carry, listed so the path is accounted for |
 | `dropped_during_pack[]` | create | paths that vanished or changed into something else between the scan and the read, each with a `cause` saying which; not in the payload |
+| `stats` / `written` | inspect | `stats` is the manifest's planned counts; `written` is what the trailer says went into the payload, null unless the trailer was read — they differ when paths were dropped while the pack ran |
 | `skipped_cache[]` | inspect / create / restore | dropped caches with `file_count` / `total_bytes`; figures that do not look like a build tree's mean the rule caught the wrong directory |
 | `skipped_cache[].secrets` | inspect / create / restore | credential-looking files that were inside a dropped cache — not packed, but worth knowing are on your disk |
 | `dangling_symlinks` | restore | restored links whose targets do not exist here |
@@ -3340,7 +3276,37 @@ if it is what you expect.
 | `secrets_not_carried` | restore | move these out of band |
 | `hard_links_not_created` | restore | links the archive named and restore did not create; each carries the `ln` command that would, once you have looked at the target |
 
-`needs_attention` is true when any of the above needs follow-up.
+`needs_attention` is true when any of the above needs follow-up. It and
+`attention` — one item per thing to look at, each tagged by `kind` — are on all
+four tools (`pack_create`, `pack_restore`, `pack_inspect`, `pack_verify`), and
+`needs_attention` is true when `attention` is not empty, and for a `failed`
+`pack_verify` even when it is: a damaged archive needs someone to look.
+
+`pack_inspect` reads the manifest only unless `files` is set, and says which in
+`trailer` (`read`, `not_read`, `absent` or `unreadable`): with `not_read`,
+`attention_complete` is `false` because the trailer's own items (paths dropped
+while the pack ran) were not looked at. `unreadable` means the whole archive was
+read and its trailer is there but broken: that is an item in `attention`
+(`trailer_unreadable`), not a clean archive.
+
+## Exit codes and JSON
+
+The CLI gives a program the same answers. `--json` on `lds pack create`,
+`restore`, `inspect` and `verify` prints one JSON document — the same fields
+these tools return — and nothing else on stdout. `--exit-code` makes the exit
+status say how the run went:
+
+| code | meaning |
+|---|---|
+| 0 | success, nothing needs attention |
+| 1 | failure (an error, or `verify` found the archive damaged) |
+| 2 | usage error |
+| 3 | success, with items needing attention (only with `--exit-code`) |
+
+Without `--exit-code` a run that succeeds exits 0 whether or not it has
+attention items, as before. `lds pack inspect --exit-code` reads the whole
+archive so the trailer's items count; without it, inspect reads the manifest
+only.
 
 ## Integrity
 
@@ -3430,7 +3396,7 @@ async fn serve_mcp() -> Result<()> {
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> Result<std::process::ExitCode> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .with_writer(std::io::stderr)
@@ -3439,9 +3405,13 @@ async fn main() -> Result<()> {
     // Route to CLI mode when any argument is supplied; otherwise use the
     // existing MCP stdio serve path (preserves Auto session-start behaviour).
     if std::env::args_os().count() <= 1 {
-        serve_mcp().await
+        serve_mcp().await?;
+        Ok(std::process::ExitCode::SUCCESS)
     } else {
-        cli::run()
+        // A CLI run can ask for a non-zero exit without having failed (a pack
+        // with items needing attention, under `--exit-code`); an error is still
+        // reported by the `Err` path, exit 1.
+        Ok(std::process::ExitCode::from(cli::run()?))
     }
 }
 

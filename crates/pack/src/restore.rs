@@ -35,13 +35,16 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
+use crate::attention::{self, Attention, Operation, Outcome};
 use crate::contained::Contained;
 use crate::create::PAYLOAD_PREFIX;
 use crate::error::PackError;
 use crate::manifest::{
     CacheRecord, Manifest, SkipRecord, SymlinkRecord, WorktreeOrigin, WorktreeRecord,
 };
+use crate::record::{PackRecord, TrailerState, read_trailer_state};
 use crate::scan::canonicalize_or;
+use crate::trailer::TRAILER_NAME;
 
 /// Inputs for [`restore`].
 #[derive(Debug, Clone)]
@@ -164,6 +167,15 @@ pub struct RestoreReport {
     /// it is the operator's, which is the whole reason the entry is listed
     /// here rather than acted on — see [`HardLinkRecord`].
     pub hard_links_not_created: Vec<HardLinkRecord>,
+    /// Everything above that needs the operator, as one list, plus what the
+    /// archive's trailer says was lost while it was being packed.
+    ///
+    /// This is the single answer to "does this restore need a look?": the lists
+    /// above stay for callers that want the detail, and [`Self::needs_attention`]
+    /// and [`Self::outcome`] are both read off it. `link_reports_suppressed` and
+    /// `regenerable_caches` are informational and contribute nothing, as they
+    /// never did.
+    pub attention: Vec<Attention>,
 }
 
 /// A hard link the archive carried and the restore did not create.
@@ -271,14 +283,76 @@ impl RestoreReport {
     /// counts a destination that already holds files: proceeding there needs
     /// `--force`, and whatever the pack does not carry stays behind.
     pub fn needs_attention(&self) -> bool {
-        !self.dangling_symlinks.is_empty()
-            || !self.missing_worktrees.is_empty()
-            || !self.conflicting_worktrees.is_empty()
-            || self.missing_worktree_parent.is_some()
-            || !self.secrets_not_carried.is_empty()
-            || !self.would_overwrite.is_empty()
-            || !self.would_remain.is_empty()
-            || !self.hard_links_not_created.is_empty()
+        self.outcome().needs_attention()
+    }
+
+    /// How the restore ended: [`Outcome::Attention`] when [`Self::attention`] has
+    /// anything in it, else [`Outcome::Success`]. A restore that failed returned
+    /// an error and has no report.
+    pub fn outcome(&self) -> Outcome {
+        Outcome::from_attention(&self.attention)
+    }
+
+    /// Fill [`Self::attention`] from the lists already on the report and the
+    /// archive's record.
+    ///
+    /// The archive's own items come from [`attention::of_record`]; the rest are
+    /// this restore's findings on this machine, one item per entry of the list
+    /// that holds it, so the two cannot disagree.
+    fn with_attention(mut self, trailer: TrailerState) -> Self {
+        let record = PackRecord {
+            head: self.manifest.clone(),
+            trailer,
+        };
+        let mut items = attention::of_record(&record, Operation::Restore);
+        items.extend(
+            self.dangling_symlinks
+                .iter()
+                .map(|s| Attention::DanglingSymlink {
+                    path: s.path.clone(),
+                    target: s.target.clone(),
+                }),
+        );
+        items.extend(
+            self.missing_worktrees
+                .iter()
+                .map(|name| Attention::MissingWorktree { name: name.clone() }),
+        );
+        items.extend(
+            self.conflicting_worktrees
+                .iter()
+                .map(|c| Attention::ConflictingWorktree {
+                    name: c.name.clone(),
+                    path: c.path.clone(),
+                    found: c.found.clone(),
+                }),
+        );
+        if let Some(parent_root) = &self.missing_worktree_parent {
+            items.push(Attention::MissingWorktreeParent {
+                parent_root: parent_root.clone(),
+            });
+        }
+        items.extend(
+            self.would_overwrite
+                .iter()
+                .map(|path| Attention::WouldOverwrite { path: path.clone() }),
+        );
+        items.extend(
+            self.would_remain
+                .iter()
+                .map(|path| Attention::WouldRemain { path: path.clone() }),
+        );
+        items.extend(
+            self.hard_links_not_created
+                .iter()
+                .map(|h| Attention::HardLinkNotCreated {
+                    path: h.path.clone(),
+                    target: h.target.clone(),
+                    command: h.command.clone(),
+                }),
+        );
+        self.attention = items;
+        self
     }
 }
 
@@ -319,7 +393,7 @@ pub fn restore(opts: &RestoreOptions) -> Result<RestoreReport, PackError> {
     std::fs::create_dir_all(&opts.dest)?;
     let dest = resolve_dest(&opts.dest);
 
-    let (entries_written, hard_links_not_created) = unpack_payload(&opts.archive, &dest)?;
+    let (entries_written, hard_links_not_created, trailer) = unpack_payload(&opts.archive, &dest)?;
     let plan = plan_worktree_pointers(&dest, &checked, &manifest, true);
     let rewritten_worktrees = apply_worktree_plan(&plan)?;
 
@@ -349,7 +423,9 @@ pub fn restore(opts: &RestoreOptions) -> Result<RestoreReport, PackError> {
         secrets_not_carried: manifest.skipped_secret.clone(),
         hard_links_not_created,
         manifest,
-    })
+        attention: Vec::new(),
+    }
+    .with_attention(trailer))
 }
 
 /// Work out what a restore would do, touching nothing.
@@ -412,7 +488,9 @@ fn predict(
         secrets_not_carried: manifest.skipped_secret.clone(),
         hard_links_not_created,
         manifest: manifest.clone(),
-    })
+        attention: Vec::new(),
+    }
+    .with_attention(payload.trailer))
 }
 
 /// Settle on the destination path, whether or not it exists yet.
@@ -565,8 +643,13 @@ pub(crate) fn entry_plan(kind: tar::EntryType) -> EntryPlan {
 
 /// Extract every `payload/` entry into `dest`, stripping the prefix.
 ///
-/// Returns the number of entries written and the hard links that were not.
-fn unpack_payload(archive: &Path, dest: &Path) -> Result<(u64, Vec<HardLinkRecord>), PackError> {
+/// Returns the number of entries written, the hard links that were not, and what
+/// the pass saw of the trailer — it is the last entry, so extracting is the one
+/// moment the restore passes over it for free.
+fn unpack_payload(
+    archive: &Path,
+    dest: &Path,
+) -> Result<(u64, Vec<HardLinkRecord>, TrailerState), PackError> {
     let file = File::open(archive)?;
     let decoder = zstd::stream::Decoder::new(file)?;
     let mut tar = tar::Archive::new(decoder);
@@ -577,9 +660,18 @@ fn unpack_payload(archive: &Path, dest: &Path) -> Result<(u64, Vec<HardLinkRecor
 
     let mut written = 0u64;
     let mut hard_links = Vec::new();
+    let mut trailer: Option<TrailerState> = None;
     for entry in tar.entries()? {
         let mut entry = entry?;
         let path = entry.path()?.to_path_buf();
+        if path.as_os_str() == TRAILER_NAME {
+            // The first one is the one that counts; verification judges
+            // anything that follows it.
+            if trailer.is_none() {
+                trailer = Some(read_trailer_state(&mut entry));
+            }
+            continue;
+        }
         let Ok(rel) = path.strip_prefix(PAYLOAD_PREFIX) else {
             // The manifest entry, and anything else outside the payload.
             continue;
@@ -636,7 +728,7 @@ fn unpack_payload(archive: &Path, dest: &Path) -> Result<(u64, Vec<HardLinkRecor
         written += 1;
     }
 
-    Ok((written, hard_links))
+    Ok((written, hard_links, trailer.unwrap_or(TrailerState::Absent)))
 }
 
 /// Refuse an entry whose ancestors include a symlink.
@@ -2292,5 +2384,281 @@ included = true
         assert!(report.regenerable_caches.iter().any(|s| s.path == "target"));
         assert!(!dest.join(".env").exists());
         assert!(report.needs_attention());
+    }
+
+    // ------------------------------------------------------------------
+    // needs_attention keeps its meaning
+    //
+    // `needs_attention` used to be a hand-written disjunction over the report's
+    // lists and is now `!attention.is_empty()`. For an archive written before
+    // trailers there is nothing for the trailer to add, so the two have to agree
+    // on every report. The old formula is copied here as the oracle.
+    // ------------------------------------------------------------------
+
+    /// `RestoreReport::needs_attention` as it was at v0.24.1.
+    fn old_needs_attention(r: &RestoreReport) -> bool {
+        !r.dangling_symlinks.is_empty()
+            || !r.missing_worktrees.is_empty()
+            || !r.conflicting_worktrees.is_empty()
+            || r.missing_worktree_parent.is_some()
+            || !r.secrets_not_carried.is_empty()
+            || !r.would_overwrite.is_empty()
+            || !r.would_remain.is_empty()
+            || !r.hard_links_not_created.is_empty()
+    }
+
+    /// Add a regular file entry under the payload prefix.
+    fn add_file(tar: &mut tar::Builder<Vec<u8>>, path: &str, body: &[u8]) {
+        let mut h = tar::Header::new_gnu();
+        h.set_size(body.len() as u64);
+        h.set_mode(0o644);
+        h.set_cksum();
+        tar.append_data(&mut h, path, body).expect("file entry");
+    }
+
+    /// For a hand-built archive with no trailer, the new `needs_attention` gives
+    /// the value the old formula gave, in each situation the old one had a term
+    /// for, and in the clean case.
+    #[test]
+    fn test_needs_attention_matches_the_old_formula_without_a_trailer() {
+        let dir = TempDir::new().expect("tempdir");
+        let check = |label: &str, report: &RestoreReport, expected: bool| {
+            assert_eq!(
+                old_needs_attention(report),
+                expected,
+                "{label}: the oracle itself"
+            );
+            assert_eq!(report.needs_attention(), expected, "{label}");
+            assert_eq!(
+                report.outcome(),
+                if expected {
+                    Outcome::Attention
+                } else {
+                    Outcome::Success
+                },
+                "{label}"
+            );
+        };
+
+        // Clean restore.
+        let clean = dir.path().join("clean.pack");
+        craft_archive(&clean, |tar| add_file(tar, "payload/a.txt", b"a"));
+        let report =
+            restore(&RestoreOptions::new(&clean, dir.path().join("clean-dest"))).expect("restore");
+        check("clean", &report, false);
+
+        // A dangling symlink.
+        let dangling = dir.path().join("dangling.pack");
+        let manifest = format!(
+            "{BARE_MANIFEST}
+[[symlinks]]
+path = \"link\"
+target = \"/nonexistent/for/this/test\"
+outside_root = true
+"
+        );
+        craft_archive_with_manifest(&dangling, &manifest, |tar| {
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Symlink);
+            h.set_size(0);
+            h.set_mode(0o777);
+            h.set_cksum();
+            tar.append_link(&mut h, "payload/link", "/nonexistent/for/this/test")
+                .expect("symlink entry");
+        });
+        let report = restore(&RestoreOptions::new(
+            &dangling,
+            dir.path().join("dangling-dest"),
+        ))
+        .expect("restore");
+        assert_eq!(report.dangling_symlinks.len(), 1);
+        check("dangling symlink", &report, true);
+
+        // A secret that was not carried.
+        let secret = dir.path().join("secret.pack");
+        let manifest = format!(
+            "{BARE_MANIFEST}
+[[skipped_secret]]
+path = \".env\"
+reason = \"secret\"
+"
+        );
+        craft_archive_with_manifest(&secret, &manifest, |tar| {
+            add_file(tar, "payload/a.txt", b"a")
+        });
+        let report = restore(&RestoreOptions::new(
+            &secret,
+            dir.path().join("secret-dest"),
+        ))
+        .expect("restore");
+        assert_eq!(report.secrets_not_carried.len(), 1);
+        check("secret not carried", &report, true);
+
+        // A dry run over a destination that holds files: one would be replaced.
+        let collide = dir.path().join("collide.pack");
+        craft_archive(&collide, |tar| add_file(tar, "payload/a.txt", b"a"));
+        let dest = dir.path().join("collide-dest");
+        touch(&dest.join("a.txt"), "old");
+        let dry = RestoreOptions {
+            dry_run: true,
+            ..RestoreOptions::new(&collide, &dest)
+        };
+        let report = restore(&dry).expect("predict");
+        assert_eq!(report.would_overwrite, vec!["a.txt".to_string()]);
+        check("would overwrite", &report, true);
+
+        // A dry run where the destination holds only files the pack lacks.
+        let remain = dir.path().join("remain.pack");
+        craft_archive(&remain, |tar| add_file(tar, "payload/a.txt", b"a"));
+        let dest = dir.path().join("remain-dest");
+        touch(&dest.join("extra.txt"), "mine");
+        let dry = RestoreOptions {
+            dry_run: true,
+            ..RestoreOptions::new(&remain, &dest)
+        };
+        let report = restore(&dry).expect("predict");
+        assert!(report.would_overwrite.is_empty());
+        assert_eq!(report.would_remain, vec!["extra.txt".to_string()]);
+        check("would remain", &report, true);
+
+        // A dry run into a destination that does not exist is clean.
+        let report = restore(&RestoreOptions {
+            dry_run: true,
+            ..RestoreOptions::new(&clean, dir.path().join("nowhere"))
+        })
+        .expect("predict");
+        check("clean dry run", &report, false);
+
+        // A worktree registered outside the root whose checkout is not here.
+        let missing = dir.path().join("missing.pack");
+        let manifest = format!(
+            "{BARE_MANIFEST}
+[[worktrees]]
+name = \"far\"
+source_path = \"/somewhere/unrelated/wt\"
+included = false
+"
+        );
+        craft_archive_with_manifest(&missing, &manifest, |tar| {
+            add_file(tar, "payload/a.txt", b"a");
+        });
+        let report = restore(&RestoreOptions::new(
+            &missing,
+            dir.path().join("missing-dest"),
+        ))
+        .expect("restore");
+        assert_eq!(report.missing_worktrees, vec!["far".to_string()]);
+        check("missing worktree", &report, true);
+    }
+
+    /// An archive without a trailer contributes only the restore's own items:
+    /// the secret from its manifest and what this machine found, never anything
+    /// about paths dropped during the pack.
+    #[test]
+    fn test_old_archive_restore_has_no_trailer_items() {
+        let dir = TempDir::new().expect("tempdir");
+        let archive = dir.path().join("old.pack");
+        let manifest = format!(
+            "{BARE_MANIFEST}
+[[skipped_secret]]
+path = \".env\"
+reason = \"secret\"
+"
+        );
+        craft_archive_with_manifest(&archive, &manifest, |tar| {
+            add_file(tar, "payload/a.txt", b"a")
+        });
+
+        for dry_run in [false, true] {
+            let report = restore(&RestoreOptions {
+                dry_run,
+                ..RestoreOptions::new(&archive, dir.path().join(format!("dest-{dry_run}")))
+            })
+            .expect("restore");
+            assert_eq!(
+                report.attention,
+                vec![Attention::SecretNotCarried {
+                    path: ".env".to_string()
+                }],
+                "dry_run = {dry_run}"
+            );
+        }
+    }
+
+    /// A trailer that is there and garbled is not a clean archive: a restore of
+    /// it, real or predicted, still succeeds, and says it could not read the
+    /// record of what the pack lost.
+    #[test]
+    fn test_restore_of_an_archive_with_a_garbled_trailer_needs_attention() {
+        let dir = TempDir::new().expect("tempdir");
+        let archive = dir.path().join("broken.pack");
+        craft_archive(&archive, |tar| {
+            add_file(tar, "payload/a.txt", b"a");
+            add_file(tar, "pack.trailer.toml", b"this is { not a trailer");
+        });
+
+        for dry_run in [true, false] {
+            let dest = dir.path().join(format!("dest-{dry_run}"));
+            let report = restore(&RestoreOptions {
+                dry_run,
+                ..RestoreOptions::new(&archive, &dest)
+            })
+            .expect("a garbled trailer does not stop a restore");
+            assert!(
+                report
+                    .attention
+                    .iter()
+                    .any(|a| matches!(a, Attention::TrailerUnreadable { .. })),
+                "dry_run = {dry_run}: {:?}",
+                report.attention
+            );
+            assert_eq!(report.outcome(), Outcome::Attention, "dry_run = {dry_run}");
+            assert!(report.needs_attention());
+        }
+        assert!(dir.path().join("dest-false/a.txt").is_file());
+    }
+
+    /// A path the pack dropped while it ran makes a restore of that archive need
+    /// attention, on a real restore and on its prediction alike.
+    #[test]
+    fn test_restore_reports_what_the_trailer_says_was_dropped() {
+        use crate::trailer::{DropCause, DroppedRecord};
+
+        let dir = TempDir::new().expect("tempdir");
+        let root = fs::canonicalize(dir.path())
+            .expect("canonicalize")
+            .join("proj");
+        touch(&root.join("a.txt"), "a");
+        touch(&root.join("b.txt"), "b");
+        let out = dir.path().join("proj.pack");
+        let opts = CreateOptions::new(&root, &out, "0.25.0");
+        let scanned = crate::scan::scan_with(&root, &opts.rules).expect("scan");
+        // The tree changes after the scan: `b.txt` is gone before it is read.
+        fs::remove_file(root.join("b.txt")).expect("remove");
+        let created = crate::create::create_from_scan(&opts, &root, &scanned).expect("create");
+        assert_eq!(
+            created.dropped_during_pack,
+            vec![DroppedRecord {
+                path: "b.txt".to_string(),
+                cause: DropCause::Vanished,
+            }]
+        );
+
+        for dry_run in [true, false] {
+            let report = restore(&RestoreOptions {
+                dry_run,
+                ..RestoreOptions::new(&out, dir.path().join(format!("dest-{dry_run}")))
+            })
+            .expect("restore");
+            assert!(report.needs_attention(), "dry_run = {dry_run}");
+            assert!(
+                report.attention.contains(&Attention::DroppedDuringPack {
+                    path: "b.txt".to_string(),
+                    cause: DropCause::Vanished,
+                }),
+                "dry_run = {dry_run}: {:?}",
+                report.attention
+            );
+        }
     }
 }

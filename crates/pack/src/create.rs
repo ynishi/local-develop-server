@@ -13,8 +13,10 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
+use crate::attention::{self, Attention, Operation, Outcome};
 use crate::error::PackError;
 use crate::manifest::{DigestAlgorithm, MANIFEST_NAME, Manifest, PACK_FORMAT_VERSION, Stats};
+use crate::record::{PackRecord, TrailerState, TrailerSummary};
 use crate::rules::PackRules;
 use crate::scan::{self, Entry, EntryClass, EntryKind, Scan};
 use crate::trailer::{self, DropCause, DroppedRecord, TRAILER_NAME, Trailer, TrailerEntry};
@@ -91,6 +93,64 @@ pub struct CreateReport {
     /// [`Self::dropped_during_pack`] too. On a dry run, which writes nothing,
     /// this is the plan.
     pub written: Stats,
+    /// The archive as a reader of it would see it: [`Self::manifest`] as the head,
+    /// and the trailer as it was written.
+    ///
+    /// On a dry run nothing was written, so the trailer is
+    /// [`TrailerState::NotRead`] and [`Self::attention`] holds only what the
+    /// manifest says.
+    pub record: PackRecord,
+    /// What needs attention after this run: secrets that were not carried,
+    /// links that leave the project, worktrees packed separately, and paths
+    /// that changed before they could be read.
+    ///
+    /// Built by [`attention::of_record`] from [`Self::record`], so a run and a
+    /// later `inspect` of its archive list the same items.
+    pub attention: Vec<Attention>,
+}
+
+impl CreateReport {
+    /// How the run ended: [`Outcome::Attention`] when there is anything in
+    /// [`Self::attention`], else [`Outcome::Success`]. A run that failed returned
+    /// an error and has no report.
+    pub fn outcome(&self) -> Outcome {
+        Outcome::from_attention(&self.attention)
+    }
+
+    /// Assemble the report, deriving the attention list from the record.
+    fn new(
+        manifest: Manifest,
+        trailer: TrailerState,
+        out_path: PathBuf,
+        compressed_bytes: u64,
+        dry_run: bool,
+    ) -> Self {
+        let (dropped_during_pack, written) = match &trailer {
+            TrailerState::Read(summary) => {
+                (summary.dropped_during_pack.clone(), summary.written.clone())
+            }
+            // A dry run reads nothing, so the plan is all there is. (`create`
+            // never has an absent or broken trailer: it writes its own.)
+            TrailerState::NotRead | TrailerState::Absent | TrailerState::Unreadable { .. } => {
+                (Vec::new(), manifest.stats.clone())
+            }
+        };
+        let record = PackRecord {
+            head: manifest.clone(),
+            trailer,
+        };
+        let attention = attention::of_record(&record, Operation::Create);
+        Self {
+            manifest,
+            out_path,
+            compressed_bytes,
+            dry_run,
+            dropped_during_pack,
+            written,
+            record,
+            attention,
+        }
+    }
 }
 
 /// Pack a project root into a single archive.
@@ -120,7 +180,7 @@ pub fn create(opts: &CreateOptions) -> Result<CreateReport, PackError> {
 ///
 /// A separate function so that a test can change the tree between the scan and
 /// the write — the window in which the write has to defend itself.
-fn create_from_scan(
+pub(crate) fn create_from_scan(
     opts: &CreateOptions,
     root: &Path,
     scanned: &Scan,
@@ -131,15 +191,13 @@ fn create_from_scan(
     if opts.dry_run {
         // Everything the caller needs to decide is in the manifest; stop
         // before the first byte is written.
-        let written = manifest.stats.clone();
-        return Ok(CreateReport {
+        return Ok(CreateReport::new(
             manifest,
-            out_path: opts.out.clone(),
-            compressed_bytes: 0,
-            dry_run: true,
-            dropped_during_pack: Vec::new(),
-            written,
-        });
+            TrailerState::NotRead,
+            opts.out.clone(),
+            0,
+            true,
+        ));
     }
 
     // One handle on the root for the whole run: every entry is opened relative
@@ -187,14 +245,16 @@ fn create_from_scan(
         .persist(&opts.out)
         .map_err(|e| PackError::Io(e.error))?;
 
-    Ok(CreateReport {
+    Ok(CreateReport::new(
         manifest,
-        out_path: opts.out.clone(),
+        TrailerState::Read(TrailerSummary {
+            dropped_during_pack,
+            written,
+        }),
+        opts.out.clone(),
         compressed_bytes,
-        dry_run: false,
-        dropped_during_pack,
-        written,
-    })
+        false,
+    ))
 }
 
 /// Open the file the archive is written to before it is renamed into place.
@@ -1929,6 +1989,100 @@ mod tests {
         let seen =
             read_link(&root_dir, &entry_at(root, "long", EntryKind::Symlink)).expect("read_link");
         assert!(matches!(seen, Observed::Seen(t) if t == Path::new(&target)));
+    }
+
+    /// The report carries the same record a later reader of the archive gets,
+    /// and its attention list is what that reader would list.
+    #[test]
+    fn test_report_record_and_attention_match_the_archive() {
+        let dir = TempDir::new().expect("tempdir");
+        let root = dir.path().join("proj");
+        touch(&root.join("a.txt"), "a");
+        touch(&root.join(".env"), "S=1");
+        let out = dir.path().join("proj.pack");
+
+        let report = create(&CreateOptions::new(&root, &out, "0.25.0")).expect("create");
+
+        assert!(matches!(report.record.trailer, TrailerState::Read(_)));
+        assert_eq!(
+            report.record.head.project_name,
+            report.manifest.project_name
+        );
+        assert_eq!(
+            report.attention,
+            vec![Attention::SecretNotCarried {
+                path: ".env".to_string()
+            }]
+        );
+        assert_eq!(report.outcome(), Outcome::Attention);
+        assert_eq!(
+            report.attention,
+            crate::inspect::inspect_report(&out, true)
+                .expect("inspect")
+                .attention,
+            "a run and a later inspect list the same items"
+        );
+    }
+
+    /// A project with nothing to look at is a plain success.
+    #[test]
+    fn test_clean_project_is_success() {
+        let dir = TempDir::new().expect("tempdir");
+        let root = dir.path().join("proj");
+        touch(&root.join("a.txt"), "a");
+
+        let report = create(&CreateOptions::new(
+            &root,
+            dir.path().join("proj.pack"),
+            "0.25.0",
+        ))
+        .expect("create");
+        assert!(report.attention.is_empty());
+        assert_eq!(report.outcome(), Outcome::Success);
+    }
+
+    /// A dry run reads no trailer, so it lists the manifest's items only, and
+    /// says its trailer was not read.
+    #[test]
+    fn test_dry_run_record_has_no_trailer() {
+        let dir = TempDir::new().expect("tempdir");
+        let root = dir.path().join("proj");
+        touch(&root.join("a.txt"), "a");
+        touch(&root.join(".env"), "S=1");
+        let mut opts = CreateOptions::new(&root, dir.path().join("proj.pack"), "0.25.0");
+        opts.dry_run = true;
+
+        let report = create(&opts).expect("create");
+        assert!(matches!(report.record.trailer, TrailerState::NotRead));
+        assert_eq!(report.attention.len(), 1);
+        assert!(!opts.out.exists());
+    }
+
+    /// A path that vanished while packing is on the attention list, so an
+    /// unattended run sees it.
+    #[test]
+    fn test_dropped_path_is_attention() {
+        let dir = TempDir::new().expect("tempdir");
+        let root = fs::canonicalize({
+            fs::create_dir_all(dir.path().join("proj")).expect("mkdir");
+            dir.path().join("proj")
+        })
+        .expect("canonicalize");
+        touch(&root.join("a.txt"), "a");
+        touch(&root.join("b.txt"), "b");
+        let opts = CreateOptions::new(&root, dir.path().join("proj.pack"), "0.25.0");
+        let scanned = scan::scan_with(&root, &opts.rules).expect("scan");
+        fs::remove_file(root.join("b.txt")).expect("remove");
+
+        let report = create_from_scan(&opts, &root, &scanned).expect("create");
+        assert_eq!(
+            report.attention,
+            vec![Attention::DroppedDuringPack {
+                path: "b.txt".to_string(),
+                cause: DropCause::Vanished,
+            }]
+        );
+        assert_eq!(report.outcome(), Outcome::Attention);
     }
 
     /// True if any entry body in the archive contains `needle`.
