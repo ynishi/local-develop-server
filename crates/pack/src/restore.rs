@@ -33,18 +33,288 @@ use std::collections::{BTreeSet, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
+use glob::{MatchOptions, Pattern};
 use serde::Serialize;
 
 use crate::attention::{self, Attention, Operation, Outcome};
 use crate::contained::Contained;
 use crate::create::PAYLOAD_PREFIX;
 use crate::error::PackError;
+use crate::inspect::Payload;
 use crate::manifest::{
     CacheRecord, Manifest, SkipRecord, SymlinkRecord, WorktreeOrigin, WorktreeRecord,
 };
 use crate::record::{PackRecord, TrailerState, read_trailer_state};
 use crate::scan::canonicalize_or;
-use crate::trailer::TRAILER_NAME;
+use crate::trailer::{ChangedRecord, DroppedRecord, TRAILER_NAME};
+
+/// Which part of an archive a restore is for.
+///
+/// A two-case enum rather than a list that happens to be empty: "restore
+/// everything" and "restore what these patterns name" are different requests,
+/// and a selection that matched nothing must not quietly turn into the first.
+///
+/// Patterns are globs over paths relative to the project root, written with `/`.
+/// `*` and `?` stay within one path component; `**` crosses components. A pattern
+/// that names a directory selects everything under it, so `src` and `src/**`
+/// choose the same entries. A trailing `/` and a leading `./` are ignored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Selection {
+    /// The whole archive.
+    All,
+    /// Only the entries these patterns select.
+    Only(Patterns),
+}
+
+/// The compiled patterns of a partial [`Selection`].
+///
+/// Built only through [`Selection::only`], so a value of this type always holds
+/// patterns that compiled and at least one of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Patterns {
+    /// What the caller wrote, in the order given.
+    raw: Vec<String>,
+    /// `raw`, normalized and compiled; same length, same order.
+    compiled: Vec<Pattern>,
+}
+
+/// `*` does not cross a `/`; every other option is the `glob` default.
+const MATCH_OPTIONS: MatchOptions = MatchOptions {
+    case_sensitive: true,
+    require_literal_separator: true,
+    require_literal_leading_dot: false,
+};
+
+/// A pattern as it is matched: no leading `./`, no trailing `/`.
+fn normalize_pattern(raw: &str) -> &str {
+    raw.trim_start_matches("./").trim_end_matches('/')
+}
+
+impl Selection {
+    /// Select the entries `patterns` name; an empty slice selects everything.
+    ///
+    /// # Errors
+    ///
+    /// [`PackError::BadPattern`] naming the first pattern that is not a valid
+    /// glob.
+    pub fn only(patterns: &[String]) -> Result<Self, PackError> {
+        if patterns.is_empty() {
+            return Ok(Self::All);
+        }
+        let compiled = patterns
+            .iter()
+            .map(|raw| {
+                Pattern::new(normalize_pattern(raw)).map_err(|e| PackError::BadPattern {
+                    pattern: raw.clone(),
+                    message: e.to_string(),
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self::Only(Patterns {
+            raw: patterns.to_vec(),
+            compiled,
+        }))
+    }
+
+    /// Whether the entry at `rel` (relative to the project root, `/`-separated)
+    /// is selected: it matches a pattern, or one of its ancestors does.
+    pub fn matches(&self, rel: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Only(patterns) => patterns.compiled.iter().any(|p| selects(p, rel)),
+        }
+    }
+
+    /// Whether a dropped cache is selected: the selection matches the cache
+    /// directory itself, or something inside it.
+    ///
+    /// The one answer to this question — [`selected_records`] and the
+    /// unmatched-pattern check both ask it, differing only in `reach`.
+    ///
+    /// A dropped cache is not in the payload, so the entries under it are not
+    /// there to be tested one by one. A pattern can select inside `dir` when its
+    /// leading components can match `dir`'s and it names something below them, or
+    /// (for [`Reach::ThroughGlobstar`]) it reaches a `**` first.
+    fn selects_cache(&self, dir: &str, reach: Reach) -> bool {
+        match self {
+            Self::All => true,
+            Self::Only(patterns) => {
+                self.matches(dir)
+                    || patterns
+                        .raw
+                        .iter()
+                        .any(|raw| could_select_inside(normalize_pattern(raw), dir, reach))
+            }
+        }
+    }
+
+    /// The patterns as given; empty for [`Selection::All`].
+    pub fn patterns(&self) -> &[String] {
+        match self {
+            Self::All => &[],
+            Self::Only(patterns) => &patterns.raw,
+        }
+    }
+
+    /// Whether this is a partial selection.
+    pub fn is_partial(&self) -> bool {
+        matches!(self, Self::Only(_))
+    }
+
+    /// The patterns, as given, that select none of `paths`.
+    fn unmatched<'a>(&self, paths: impl Iterator<Item = &'a str> + Clone) -> Vec<String> {
+        let Self::Only(patterns) = self else {
+            return Vec::new();
+        };
+        patterns
+            .raw
+            .iter()
+            .zip(&patterns.compiled)
+            .filter(|(_, pattern)| !paths.clone().any(|path| selects(pattern, path)))
+            .map(|(raw, _)| raw.clone())
+            .collect()
+    }
+}
+
+/// Whether `pattern` matches `rel` or one of its ancestors.
+fn selects(pattern: &Pattern, rel: &str) -> bool {
+    rel.match_indices('/')
+        .map(|(at, _)| &rel[..at])
+        .chain(std::iter::once(rel))
+        .any(|prefix| pattern.matches_with(prefix, MATCH_OPTIONS))
+}
+
+/// How far a pattern is allowed to reach into a directory that is not in the
+/// payload. See [`Selection::selects_cache`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    /// Only through components the pattern spells out: `node_modules/pkg/x`
+    /// reaches into `node_modules`, `**/x` does not.
+    ///
+    /// What the unmatched-pattern check uses: a leading `**` must not make every
+    /// dropped cache count as "known", or a mistyped `**/…` pattern would pass
+    /// whenever the pack dropped any cache.
+    Named,
+    /// A `**` reaches anything below it, so `**/x` may select inside any cache.
+    /// What the report reads: a cache that could hold a selected path is listed.
+    ThroughGlobstar,
+}
+
+/// Whether `pattern`, read component by component, can select a path below
+/// `dir`. See [`Selection::selects_cache`].
+fn could_select_inside(pattern: &str, dir: &str, reach: Reach) -> bool {
+    let mut pattern_parts = pattern.split('/');
+    for dir_part in dir.split('/') {
+        let Some(part) = pattern_parts.next() else {
+            // The pattern ends above `dir`: it selects `dir` itself, which the
+            // caller has already asked about.
+            return false;
+        };
+        if part == "**" {
+            return reach == Reach::ThroughGlobstar;
+        }
+        // A component that does not compile on its own (a bracket class that
+        // spans a `/`) is treated as possibly matching.
+        let fits = match Pattern::new(part) {
+            Ok(p) => p.matches_with(dir_part, MATCH_OPTIONS),
+            Err(_) => true,
+        };
+        if !fits {
+            return false;
+        }
+    }
+    true
+}
+
+/// A relative path as the `/`-joined string selections are matched against.
+fn rel_key(path: &Path) -> String {
+    path.components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// The manifest and trailer records a selection keeps.
+///
+/// Borrowed from the record they were selected from. Every list a partial
+/// restore reports about the archive's own records comes from here, and so does
+/// the attention list built from the same record — the selection is applied in
+/// one function so the two cannot disagree about what was chosen.
+pub(crate) struct SelectedRecords<'a> {
+    /// Secrets left out of the pack whose path the selection matches.
+    pub(crate) secrets: Vec<&'a SkipRecord>,
+    /// Dropped caches the selection names or reaches into.
+    pub(crate) caches: Vec<&'a CacheRecord>,
+    /// Paths lost while packing that the selection matches. Empty unless the
+    /// trailer was read.
+    pub(crate) dropped: Vec<&'a DroppedRecord>,
+    /// Files that changed while packing that the selection matches. Empty unless
+    /// the trailer was read.
+    pub(crate) changed: Vec<&'a ChangedRecord>,
+}
+
+impl SelectedRecords<'_> {
+    /// Whether the selection reached none of the record's entries.
+    fn is_empty(&self) -> bool {
+        self.secrets.is_empty()
+            && self.caches.is_empty()
+            && self.dropped.is_empty()
+            && self.changed.is_empty()
+    }
+}
+
+/// Apply `selection` to an archive's records, as a report reads them: a cache
+/// is listed when a pattern could reach into it, even through a `**`.
+///
+/// Under [`Selection::All`] everything the record holds comes back.
+pub(crate) fn selected_records<'a>(
+    record: &'a PackRecord,
+    selection: &Selection,
+) -> SelectedRecords<'a> {
+    selected_records_reaching(record, selection, Reach::ThroughGlobstar)
+}
+
+/// [`selected_records`] with the reach into dropped caches chosen by the caller.
+///
+/// The one body that filters records; the two reaches differ only in what
+/// [`Selection::selects_cache`] answers for a cache.
+fn selected_records_reaching<'a>(
+    record: &'a PackRecord,
+    selection: &Selection,
+    reach: Reach,
+) -> SelectedRecords<'a> {
+    let (dropped, changed) = match &record.trailer {
+        TrailerState::Read(trailer) => (
+            trailer
+                .dropped_during_pack
+                .iter()
+                .filter(|d| selection.matches(&d.path))
+                .collect(),
+            trailer
+                .changed_during_pack
+                .iter()
+                .filter(|c| selection.matches(&c.path))
+                .collect(),
+        ),
+        _ => (Vec::new(), Vec::new()),
+    };
+    SelectedRecords {
+        secrets: record
+            .head
+            .skipped_secret
+            .iter()
+            .filter(|s| selection.matches(&s.path))
+            .collect(),
+        caches: record
+            .head
+            .skipped_cache
+            .iter()
+            .filter(|c| selection.selects_cache(&c.path, reach))
+            .collect(),
+        dropped,
+        changed,
+    }
+}
 
 /// Inputs for [`restore`].
 #[derive(Debug, Clone)]
@@ -73,16 +343,29 @@ pub struct RestoreOptions {
     /// what would collide is precisely the point — so `force` is not required
     /// to preview one.
     pub dry_run: bool,
+    /// Which entries to restore: everything, or only what some patterns select.
+    ///
+    /// A partial restore writes only the selected entries and does no worktree
+    /// wiring — the pointer files it would repair name absolute paths on the
+    /// machine the pack came from, and writing them into a tree that holds only
+    /// part of a project would break whatever worktree is already there. A
+    /// pattern that matches nothing the archive knows about — no payload entry,
+    /// and no secret, cache or lost path it records — is
+    /// [`PackError::UnmatchedPatterns`], raised before anything is written. One
+    /// that reaches only such a record is reported, not refused.
+    pub selection: Selection,
 }
 
 impl RestoreOptions {
-    /// Build options that refuse to touch an existing destination.
+    /// Build options that restore the whole archive and refuse to touch an
+    /// existing destination.
     pub fn new(archive: impl Into<PathBuf>, dest: impl Into<PathBuf>) -> Self {
         Self {
             archive: archive.into(),
             dest: dest.into(),
             force: false,
             dry_run: false,
+            selection: Selection::All,
         }
     }
 }
@@ -167,6 +450,19 @@ pub struct RestoreReport {
     /// it is the operator's, which is the whole reason the entry is listed
     /// here rather than acted on — see [`HardLinkRecord`].
     pub hard_links_not_created: Vec<HardLinkRecord>,
+    /// The patterns this restore was limited to; empty means the whole archive.
+    ///
+    /// This is how a caller tells a partial restore from a full one: the
+    /// worktree fields above are empty after both a partial restore (which wires
+    /// nothing) and a full one of a pack with no worktrees.
+    pub selection_patterns: Vec<String>,
+    /// Worktree pointer files the selection matched and this restore did not
+    /// write, relative to the restored root.
+    ///
+    /// Only a partial restore leaves any: a pointer names absolute paths on the
+    /// machine the pack came from, and it is repaired only by wiring both halves
+    /// of a worktree together, which a partial restore does not do.
+    pub pointers_not_restored: Vec<String>,
     /// Everything above that needs the operator, as one list, plus what the
     /// archive's trailer says was lost while it was being packed.
     ///
@@ -299,12 +595,19 @@ impl RestoreReport {
     /// The archive's own items come from [`attention::of_record`]; the rest are
     /// this restore's findings on this machine, one item per entry of the list
     /// that holds it, so the two cannot disagree.
-    fn with_attention(mut self, trailer: TrailerState) -> Self {
+    ///
+    /// The two lists that restate the archive's own record — `secrets_not_carried`
+    /// and `regenerable_caches` — are filled here, from [`selected_records`], the
+    /// function `of_record` selects with too.
+    fn with_attention(mut self, trailer: TrailerState, selection: &Selection) -> Self {
         let record = PackRecord {
             head: self.manifest.clone(),
             trailer,
         };
-        let mut items = attention::of_record(&record, Operation::Restore);
+        let selected = selected_records(&record, selection);
+        self.secrets_not_carried = selected.secrets.into_iter().cloned().collect();
+        self.regenerable_caches = selected.caches.into_iter().cloned().collect();
+        let mut items = attention::of_record(&record, Operation::Restore(selection));
         items.extend(
             self.dangling_symlinks
                 .iter()
@@ -351,6 +654,11 @@ impl RestoreReport {
                     command: h.command.clone(),
                 }),
         );
+        items.extend(
+            self.pointers_not_restored
+                .iter()
+                .map(|path| Attention::PointerNotRestored { path: path.clone() }),
+        );
         self.attention = items;
         self
     }
@@ -377,29 +685,50 @@ impl RestoreReport {
 ///   if the archive is crafted. The manifest is checked before the first byte
 ///   is written, so an archive that lies about where its worktrees go is
 ///   refused with the destination still empty.
+/// - [`PackError::UnmatchedPatterns`] if a partial selection has a pattern that
+///   matches nothing the archive knows about (no payload entry, and no secret,
+///   cache or lost path it records). Raised before the destination is created,
+///   so nothing is written.
 /// - [`PackError::Io`] on read or write failure.
 pub fn restore(opts: &RestoreOptions) -> Result<RestoreReport, PackError> {
     let manifest = crate::inspect::verify(&opts.archive)?;
     let checked = check_archive_paths(&manifest)?;
     let destination_exists = opts.dest.exists();
+    let withheld = withheld_pointers(&opts.selection, &checked);
 
     if opts.dry_run {
-        return predict(opts, &checked, &manifest, destination_exists);
+        let chosen = choose(&opts.archive, &manifest, &opts.selection, &withheld)?;
+        return predict(opts, &checked, &manifest, destination_exists, chosen);
     }
 
     if destination_exists && !opts.force {
         return Err(PackError::DestinationExists(opts.dest.clone()));
     }
+    // A partial restore reads the payload list first, so a pattern that matches
+    // nothing is refused before the destination exists, and so the set it writes
+    // is the one a dry run predicts. A whole restore has nothing to check and
+    // reads the archive once, as it always did.
+    let chosen = if opts.selection.is_partial() {
+        choose(&opts.archive, &manifest, &opts.selection, &withheld)?
+    } else {
+        Chosen::whole()
+    };
     std::fs::create_dir_all(&opts.dest)?;
     let dest = resolve_dest(&opts.dest);
 
-    let (entries_written, hard_links_not_created, trailer) = unpack_payload(&opts.archive, &dest)?;
-    let plan = plan_worktree_pointers(&dest, &checked, &manifest, true);
+    let (entries_written, hard_links_not_created, trailer) =
+        unpack_payload(&opts.archive, &dest, &chosen)?;
+    // Wiring writes both pointer files of a worktree, and a partial restore has
+    // only some of the tree: it wires nothing.
+    let plan = if opts.selection.is_partial() {
+        WorktreePlan::default()
+    } else {
+        plan_worktree_pointers(&dest, &checked, &manifest, true)
+    };
     let rewritten_worktrees = apply_worktree_plan(&plan)?;
 
-    let dangling_symlinks = manifest
-        .symlinks
-        .iter()
+    let dangling_symlinks = chosen
+        .symlinks(&manifest)
         .filter(|s| is_dangling(&dest, s))
         .cloned()
         .collect();
@@ -419,13 +748,196 @@ pub fn restore(opts: &RestoreOptions) -> Result<RestoreReport, PackError> {
         missing_worktree_parent: plan.missing_parent,
         dangling_symlinks,
         link_reports_suppressed,
-        regenerable_caches: manifest.skipped_cache.clone(),
-        secrets_not_carried: manifest.skipped_secret.clone(),
+        // Filled by `with_attention`, from the same selection as the items.
+        regenerable_caches: Vec::new(),
+        secrets_not_carried: Vec::new(),
         hard_links_not_created,
+        selection_patterns: opts.selection.patterns().to_vec(),
+        pointers_not_restored: chosen.pointers_not_restored,
         manifest,
         attention: Vec::new(),
     }
-    .with_attention(trailer))
+    .with_attention(trailer, &opts.selection))
+}
+
+/// The set of payload entries a restore takes, decided once.
+///
+/// [`choose`] builds it; the dry run reports from it and [`unpack_payload`]
+/// writes exactly it, so the prediction and the restore cannot select by two
+/// routes. The same set answers which recorded symlinks and hard links belong to
+/// the restore. A whole restore does not scan ahead, so it carries
+/// [`Chosen::whole`], which says "everything" without listing it.
+struct Chosen {
+    /// Every entry is taken, as under [`Selection::All`]; the sets below are then
+    /// not consulted for membership.
+    everything: bool,
+    /// Payload paths the restore writes, in archive order.
+    paths: Vec<String>,
+    /// `paths`, for lookup.
+    written: BTreeSet<String>,
+    /// Hard links the restore reports, as `(path, target)`.
+    hard_links: Vec<(String, String)>,
+    /// `hard_links`' paths, for lookup.
+    linked: BTreeSet<String>,
+    /// Selected worktree pointer files the restore leaves unwritten.
+    pointers_not_restored: Vec<String>,
+    /// What the pass saw of the trailer.
+    trailer: TrailerState,
+}
+
+impl Chosen {
+    /// Everything, without having read the payload list.
+    fn whole() -> Self {
+        Self {
+            everything: true,
+            paths: Vec::new(),
+            written: BTreeSet::new(),
+            hard_links: Vec::new(),
+            linked: BTreeSet::new(),
+            pointers_not_restored: Vec::new(),
+            trailer: TrailerState::Absent,
+        }
+    }
+
+    /// Whether the payload entry at `rel` is written.
+    fn writes(&self, rel: &str) -> bool {
+        self.everything || self.written.contains(rel)
+    }
+
+    /// Whether the hard link at `rel` is one this restore reports.
+    fn reports_hard_link(&self, rel: &str) -> bool {
+        self.everything || self.linked.contains(rel)
+    }
+
+    /// The manifest's recorded symlinks that belong to this restore.
+    fn symlinks<'a>(
+        &'a self,
+        manifest: &'a Manifest,
+    ) -> impl Iterator<Item = &'a SymlinkRecord> + 'a {
+        manifest
+            .symlinks
+            .iter()
+            .filter(move |s| self.everything || self.written.contains(&s.path))
+    }
+}
+
+/// Read the payload list and take the selected part of it.
+///
+/// This is the pass a dry run always made; a partial real restore makes it too,
+/// before it writes, so that both ask the same question of the same list.
+///
+/// # Errors
+///
+/// - [`PackError::UnmatchedPatterns`] if a pattern selects nothing the archive
+///   knows about: no payload path, and nothing it records as a secret it did not
+///   carry, a cache it dropped, or a path that changed or was lost while packing.
+///   A pattern that reaches only such a record is not an error — the archive says
+///   the path was deliberately not carried, and the restore reports that through
+///   the usual lists and attention items instead of claiming the path is absent.
+/// - As [`crate::inspect::scan_payload`].
+fn choose(
+    archive: &Path,
+    manifest: &Manifest,
+    selection: &Selection,
+    withheld: &BTreeSet<String>,
+) -> Result<Chosen, PackError> {
+    let payload = crate::inspect::scan_payload(archive)?;
+    let Payload {
+        paths,
+        hard_links,
+        trailer,
+    } = payload;
+
+    let unmatched = selection.unmatched(
+        paths
+            .iter()
+            .map(String::as_str)
+            .chain(hard_links.iter().map(|(rel, _)| rel.as_str())),
+    );
+    if !unmatched.is_empty() {
+        // Each pattern left over is asked of the same filter the report uses,
+        // alone, so "the archive knows about it" and "the report lists it" are
+        // one answer.
+        let record = PackRecord {
+            head: manifest.clone(),
+            trailer: trailer.clone(),
+        };
+        // A cache counts only when the pattern names it or reaches into it by
+        // its own components, not through a leading `**` ([`Reach::Named`]).
+        let nowhere: Vec<String> = unmatched
+            .into_iter()
+            .filter(|raw| {
+                Selection::only(std::slice::from_ref(raw)).map_or(true, |alone| {
+                    selected_records_reaching(&record, &alone, Reach::Named).is_empty()
+                })
+            })
+            .collect();
+        if !nowhere.is_empty() {
+            return Err(PackError::UnmatchedPatterns { patterns: nowhere });
+        }
+    }
+
+    // The one place the selection picks payload entries. Everything after this
+    // — the prediction, the writer, the symlink and hard link lists — reads the
+    // set built here.
+    let mut chosen = Chosen {
+        everything: !selection.is_partial(),
+        paths: Vec::new(),
+        written: BTreeSet::new(),
+        hard_links: hard_links
+            .into_iter()
+            .filter(|(rel, _)| selection.matches(rel))
+            .collect(),
+        linked: BTreeSet::new(),
+        pointers_not_restored: Vec::new(),
+        trailer,
+    };
+    chosen.linked = chosen
+        .hard_links
+        .iter()
+        .map(|(rel, _)| rel.clone())
+        .collect();
+    for path in paths.into_iter().filter(|p| selection.matches(p)) {
+        if withheld.contains(&path) {
+            chosen.pointers_not_restored.push(path);
+        } else {
+            chosen.written.insert(path.clone());
+            chosen.paths.push(path);
+        }
+    }
+    Ok(chosen)
+}
+
+/// The worktree pointer files a partial restore must not write.
+///
+/// Each names absolute paths on the machine the pack came from. A whole restore
+/// rewrites them for the new location as it wires a worktree's two halves
+/// together; a partial one does no wiring, so a pointer it extracted would be
+/// left aimed at the old machine — or, over an existing tree, would replace a
+/// working pointer with one that is wrong. The set is empty for
+/// [`Selection::All`], which writes them and then repairs them.
+///
+/// Three kinds: a registered worktree's admin `gitdir`, an included worktree's
+/// own `.git` file, and the root's `.git` file when the root is itself a
+/// worktree.
+fn withheld_pointers(selection: &Selection, checked: &Checked<'_>) -> BTreeSet<String> {
+    let mut files = BTreeSet::new();
+    if !selection.is_partial() {
+        return files;
+    }
+    for worktree in &checked.worktrees {
+        files.insert(format!(
+            ".git/worktrees/{}/gitdir",
+            rel_key(worktree.name.as_path())
+        ));
+        if let Some(path) = &worktree.path {
+            files.insert(format!("{}/.git", rel_key(path.as_path())));
+        }
+    }
+    if checked.origin.is_some() {
+        files.insert(".git".to_string());
+    }
+    files
 }
 
 /// Work out what a restore would do, touching nothing.
@@ -443,28 +955,37 @@ fn predict(
     checked: &Checked<'_>,
     manifest: &Manifest,
     destination_exists: bool,
+    chosen: Chosen,
 ) -> Result<RestoreReport, PackError> {
     let dest = resolve_dest(&opts.dest);
-    let payload = crate::inspect::scan_payload(&opts.archive)?;
-    let payload_set: BTreeSet<&str> = payload.paths.iter().map(|s| s.as_str()).collect();
-    let hard_links_not_created = payload
+    let partial = opts.selection.is_partial();
+    // What will exist once the restore has run: the chosen entries only.
+    let payload_set: BTreeSet<&str> = chosen.paths.iter().map(|s| s.as_str()).collect();
+    let hard_links_not_created = chosen
         .hard_links
         .iter()
         .map(|(rel, target)| HardLinkRecord::new(&dest, Path::new(rel), target))
         .collect();
 
     let (would_overwrite, would_remain) = if destination_exists {
-        compare_destination(&dest, &payload_set)
+        let (overwrite, remain) = compare_destination(&dest, &payload_set);
+        // "Remains" is the rest of a tree the pack was meant to replace as a
+        // whole; a partial restore replaces none of it, so every other file
+        // staying is the point and not a finding.
+        (overwrite, if partial { Vec::new() } else { remain })
     } else {
         (Vec::new(), Vec::new())
     };
 
-    let plan = plan_worktree_pointers(&dest, checked, manifest, false);
+    let plan = if partial {
+        WorktreePlan::default()
+    } else {
+        plan_worktree_pointers(&dest, checked, manifest, false)
+    };
     let rewritten_worktrees = plan.pairs.iter().map(|p| p.name.clone()).collect();
 
-    let dangling_symlinks = manifest
-        .symlinks
-        .iter()
+    let dangling_symlinks = chosen
+        .symlinks(manifest)
         .filter(|s| would_dangle(&dest, s, &payload_set))
         .cloned()
         .collect();
@@ -474,7 +995,7 @@ fn predict(
     Ok(RestoreReport {
         dest,
         dry_run: true,
-        entries_written: payload.paths.len() as u64,
+        entries_written: chosen.paths.len() as u64,
         destination_exists,
         would_overwrite,
         would_remain,
@@ -484,13 +1005,16 @@ fn predict(
         missing_worktree_parent: plan.missing_parent,
         dangling_symlinks,
         link_reports_suppressed,
-        regenerable_caches: manifest.skipped_cache.clone(),
-        secrets_not_carried: manifest.skipped_secret.clone(),
+        // Filled by `with_attention`, from the same selection as the items.
+        regenerable_caches: Vec::new(),
+        secrets_not_carried: Vec::new(),
         hard_links_not_created,
+        selection_patterns: opts.selection.patterns().to_vec(),
+        pointers_not_restored: chosen.pointers_not_restored,
         manifest: manifest.clone(),
         attention: Vec::new(),
     }
-    .with_attention(payload.trailer))
+    .with_attention(chosen.trailer, &opts.selection))
 }
 
 /// Settle on the destination path, whether or not it exists yet.
@@ -641,7 +1165,12 @@ pub(crate) fn entry_plan(kind: tar::EntryType) -> EntryPlan {
     }
 }
 
-/// Extract every `payload/` entry into `dest`, stripping the prefix.
+/// Extract the selected `payload/` entries into `dest`, stripping the prefix.
+///
+/// Every entry is checked, chosen or not — an archive that carries an escaping
+/// name or a type a pack never contains is refused whatever was asked for. Only
+/// then is an entry written, and only when `chosen` says so: the writer looks
+/// each entry up in the set [`choose`] built and does not select again.
 ///
 /// Returns the number of entries written, the hard links that were not, and what
 /// the pass saw of the trailer — it is the last entry, so extracting is the one
@@ -649,6 +1178,7 @@ pub(crate) fn entry_plan(kind: tar::EntryType) -> EntryPlan {
 fn unpack_payload(
     archive: &Path,
     dest: &Path,
+    chosen: &Chosen,
 ) -> Result<(u64, Vec<HardLinkRecord>, TrailerState), PackError> {
     let file = File::open(archive)?;
     let decoder = zstd::stream::Decoder::new(file)?;
@@ -684,9 +1214,14 @@ fn unpack_payload(
         // untrusted input the moment it arrives from elsewhere, and one that
         // carries such an entry is not trustworthy in what remains either.
         let rel = Contained::entry(rel)?;
+        let key = rel_key(rel.as_path());
 
         match entry_plan(entry.header().entry_type()) {
-            EntryPlan::Extract => {}
+            EntryPlan::Extract => {
+                if !chosen.writes(&key) {
+                    continue;
+                }
+            }
             EntryPlan::HardLink => {
                 // The target names a file on *this* machine, not one the pack
                 // carries, so there is nothing to check it against and no
@@ -698,7 +1233,9 @@ fn unpack_payload(
                         kind: "hard link naming no target".to_string(),
                     });
                 };
-                hard_links.push(HardLinkRecord::new(dest, rel.as_path(), &target));
+                if chosen.reports_hard_link(&key) {
+                    hard_links.push(HardLinkRecord::new(dest, rel.as_path(), &target));
+                }
                 continue;
             }
             EntryPlan::Refuse(kind) => {
@@ -2660,5 +3197,904 @@ reason = \"secret\"
                 report.attention
             );
         }
+    }
+
+    // ------------------------------------------------------------------
+    // partial restore
+    // ------------------------------------------------------------------
+
+    fn only(patterns: &[&str]) -> Selection {
+        let owned: Vec<String> = patterns.iter().map(|p| p.to_string()).collect();
+        Selection::only(&owned).expect("patterns compile")
+    }
+
+    /// Every file under `dest`, as sorted `/`-joined paths. Directories are not
+    /// listed: parents of a selected file exist as a matter of course.
+    fn files_under(dest: &Path) -> Vec<String> {
+        let mut files: Vec<String> = walkdir::WalkDir::new(dest)
+            .min_depth(1)
+            .into_iter()
+            .filter_map(|e| e.ok())
+            .filter(|e| !e.file_type().is_dir())
+            .map(|e| rel_key(e.path().strip_prefix(dest).expect("under dest")))
+            .collect();
+        files.sort();
+        files
+    }
+
+    /// A small project and its pack.
+    fn small_project_pack(dir: &Path) -> PathBuf {
+        let root = dir.join("proj");
+        touch(&root.join("src/main.rs"), "fn main() {}");
+        touch(&root.join("src/lib.rs"), "lib");
+        touch(&root.join("src/util/mod.rs"), "m");
+        touch(&root.join("docs/guide.md"), "g");
+        touch(&root.join("README.md"), "r");
+        let out = dir.join("proj.pack");
+        pack(&root, &out);
+        out
+    }
+
+    /// A file path selects that file; a directory selects its whole subtree and
+    /// nothing that merely shares its prefix.
+    #[test]
+    fn test_selection_names_a_file_or_a_directory() {
+        let file = only(&["src/main.rs"]);
+        assert!(file.matches("src/main.rs"));
+        assert!(!file.matches("src/lib.rs"));
+        assert!(!file.matches("src"), "a file's parent is not selected");
+
+        let dir = only(&["src"]);
+        assert!(dir.matches("src"));
+        assert!(dir.matches("src/main.rs"));
+        assert!(dir.matches("src/util/mod.rs"));
+        assert!(!dir.matches("srcs/a.rs"));
+        assert!(!dir.matches("lib/src/a.rs"));
+
+        // The shell's spelling of a directory selects the same thing.
+        for spelled in ["src/", "./src", "./src/"] {
+            let same = only(&[spelled]);
+            assert!(same.matches("src/util/mod.rs"), "{spelled}");
+            assert!(!same.matches("srcs"), "{spelled}");
+        }
+    }
+
+    /// `*` stays inside one path component; `**` crosses them.
+    #[test]
+    fn test_selection_star_stays_in_a_component_and_double_star_crosses() {
+        let star = only(&["src/*.rs"]);
+        assert!(star.matches("src/a.rs"));
+        assert!(!star.matches("src/x/b.rs"), "`*` must not cross a `/`");
+
+        let double = only(&["src/**/*.rs"]);
+        assert!(double.matches("src/a.rs"));
+        assert!(double.matches("src/x/b.rs"));
+        assert!(double.matches("src/x/y/c.rs"));
+        assert!(!double.matches("src/x/b.txt"));
+
+        // Any one of several patterns is enough.
+        let several = only(&["README.md", "docs"]);
+        assert!(several.matches("README.md"));
+        assert!(several.matches("docs/guide.md"));
+        assert!(!several.matches("src/a.rs"));
+    }
+
+    /// A broken glob is `BadPattern` naming it; no patterns at all is the whole
+    /// archive, not an empty selection.
+    #[test]
+    fn test_selection_rejects_a_bad_glob_and_empty_means_all() {
+        match Selection::only(&["ok".to_string(), "broken[".to_string()]) {
+            Err(PackError::BadPattern { pattern, .. }) => assert_eq!(pattern, "broken["),
+            other => panic!("expected BadPattern, got {other:?}"),
+        }
+        assert_eq!(Selection::only(&[]).expect("empty"), Selection::All);
+        assert!(Selection::All.matches("anything/at/all"));
+        assert!(Selection::All.patterns().is_empty());
+        assert_eq!(only(&["a", "b"]).patterns(), ["a", "b"]);
+    }
+
+    /// A restore of part of a pack writes the selected entries and nothing else.
+    #[test]
+    fn test_partial_restore_writes_only_the_selected_entries() {
+        let dir = TempDir::new().expect("tempdir");
+        let archive = small_project_pack(dir.path());
+
+        let dest = dir.path().join("out");
+        let report = restore(&RestoreOptions {
+            selection: only(&["src/main.rs", "docs"]),
+            ..RestoreOptions::new(&archive, &dest)
+        })
+        .expect("restore");
+
+        assert_eq!(files_under(&dest), ["docs/guide.md", "src/main.rs"]);
+        assert_eq!(
+            fs::read_to_string(dest.join("src/main.rs")).expect("read"),
+            "fn main() {}"
+        );
+        assert_eq!(report.selection_patterns, ["src/main.rs", "docs"]);
+        assert!(!report.dry_run);
+        assert!(report.pointers_not_restored.is_empty());
+    }
+
+    /// The prediction names exactly the entries the real restore then writes.
+    #[test]
+    fn test_partial_dry_run_predicts_what_the_restore_writes() {
+        let dir = TempDir::new().expect("tempdir");
+        let archive = small_project_pack(dir.path());
+        let selection = only(&["src/*.rs"]);
+
+        let matched = crate::inspect::list_payload_paths(&archive)
+            .expect("list")
+            .into_iter()
+            .filter(|p| selection.matches(p))
+            .count() as u64;
+        assert_eq!(matched, 2, "src/main.rs and src/lib.rs");
+
+        let predicted = restore(&RestoreOptions {
+            dry_run: true,
+            selection: selection.clone(),
+            ..RestoreOptions::new(&archive, dir.path().join("dry"))
+        })
+        .expect("dry run");
+        assert!(predicted.dry_run);
+        assert_eq!(predicted.entries_written, matched);
+        assert_eq!(predicted.selection_patterns, ["src/*.rs"]);
+        assert!(
+            !dir.path().join("dry").exists(),
+            "a dry run writes nothing, not even the destination"
+        );
+
+        let dest = dir.path().join("real");
+        let real = restore(&RestoreOptions {
+            selection,
+            ..RestoreOptions::new(&archive, &dest)
+        })
+        .expect("restore");
+        assert_eq!(real.entries_written, predicted.entries_written);
+        assert_eq!(files_under(&dest), ["src/lib.rs", "src/main.rs"]);
+    }
+
+    /// Over an existing tree a partial restore replaces only what it carries and
+    /// the rest staying is the point: `would_remain` is empty, and
+    /// `would_overwrite` is limited to the selection.
+    #[test]
+    fn test_partial_dry_run_lists_only_selected_overwrites_and_no_remainders() {
+        let dir = TempDir::new().expect("tempdir");
+        let archive = small_project_pack(dir.path());
+        let dest = dir.path().join("work");
+        touch(&dest.join("src/main.rs"), "mine");
+        touch(&dest.join("src/lib.rs"), "mine too");
+        touch(&dest.join("notes.txt"), "not in the pack");
+
+        let predicted = restore(&RestoreOptions {
+            dry_run: true,
+            selection: only(&["src/main.rs"]),
+            ..RestoreOptions::new(&archive, &dest)
+        })
+        .expect("dry run");
+        assert_eq!(predicted.would_overwrite, ["src/main.rs"]);
+        assert!(predicted.would_remain.is_empty());
+        assert!(
+            !predicted
+                .attention
+                .iter()
+                .any(|a| matches!(a, Attention::WouldRemain { .. })),
+            "{:?}",
+            predicted.attention
+        );
+
+        // Whole-archive behaviour is unchanged: the same prediction without a
+        // selection still lists what survives.
+        let whole = restore(&RestoreOptions {
+            dry_run: true,
+            ..RestoreOptions::new(&archive, &dest)
+        })
+        .expect("dry run");
+        assert_eq!(whole.would_remain, ["notes.txt"]);
+        assert!(whole.selection_patterns.is_empty());
+    }
+
+    /// A pattern that matches nothing refuses the restore before the
+    /// destination exists, dry run or not, and names the pattern.
+    #[test]
+    fn test_unmatched_pattern_writes_nothing() {
+        let dir = TempDir::new().expect("tempdir");
+        let archive = small_project_pack(dir.path());
+
+        for dry_run in [true, false] {
+            let dest = dir.path().join(format!("never-{dry_run}"));
+            let err = restore(&RestoreOptions {
+                dry_run,
+                // The first pattern matches; the second does not. The matching
+                // one does not rescue the restore.
+                selection: only(&["src/main.rs", "src/nope.rs"]),
+                ..RestoreOptions::new(&archive, &dest)
+            })
+            .expect_err("a pattern with no match must refuse");
+            match err {
+                PackError::UnmatchedPatterns { patterns } => {
+                    assert_eq!(patterns, ["src/nope.rs"], "dry_run = {dry_run}");
+                }
+                other => panic!("dry_run = {dry_run}: expected UnmatchedPatterns, got {other:?}"),
+            }
+            assert!(
+                !dest.exists(),
+                "dry_run = {dry_run}: nothing may be written, the destination included"
+            );
+        }
+
+        // Over an existing destination (forced) nothing in it is touched either.
+        let dest = dir.path().join("existing");
+        touch(&dest.join("keep.txt"), "kept");
+        let err = restore(&RestoreOptions {
+            force: true,
+            selection: only(&["missing"]),
+            ..RestoreOptions::new(&archive, &dest)
+        })
+        .expect_err("refuse");
+        assert!(
+            matches!(err, PackError::UnmatchedPatterns { .. }),
+            "{err:?}"
+        );
+        assert_eq!(files_under(&dest), ["keep.txt"]);
+    }
+
+    /// A worktree built inside the project, wired the way git wires it.
+    fn project_with_inner_worktree(root: &Path) {
+        touch(&root.join(".git/HEAD"), "ref: refs/heads/main\n");
+        touch(&root.join("top.txt"), "t");
+        let wt = root.join(".worktrees/feature");
+        touch(&wt.join("file.txt"), "work");
+        let admin = root.join(".git/worktrees/feature");
+        fs::create_dir_all(&admin).expect("mkdir");
+        fs::write(wt.join(".git"), format!("gitdir: {}\n", admin.display())).expect("write");
+        fs::write(
+            admin.join("gitdir"),
+            format!("{}\n", wt.join(".git").display()),
+        )
+        .expect("write");
+        fs::write(admin.join("commondir"), "../..\n").expect("write");
+    }
+
+    /// A pointer file the selection reaches is not written: it names the machine
+    /// the pack came from, and a partial restore does not wire anything. It is
+    /// listed instead, and is an attention item.
+    #[test]
+    fn test_partial_restore_does_not_write_worktree_pointer_files() {
+        let dir = TempDir::new().expect("tempdir");
+        let root = dir.path().join("proj");
+        project_with_inner_worktree(&root);
+        let archive = dir.path().join("proj.pack");
+        pack(&root, &archive);
+
+        let selection = only(&[".git/worktrees/feature", ".worktrees/feature", "top.txt"]);
+        let expected_pointers = [".git/worktrees/feature/gitdir", ".worktrees/feature/.git"];
+
+        let predicted = restore(&RestoreOptions {
+            dry_run: true,
+            selection: selection.clone(),
+            ..RestoreOptions::new(&archive, dir.path().join("dry"))
+        })
+        .expect("dry run");
+
+        let dest = dir.path().join("out");
+        let real = restore(&RestoreOptions {
+            selection,
+            ..RestoreOptions::new(&archive, &dest)
+        })
+        .expect("restore");
+
+        assert_eq!(
+            files_under(&dest),
+            [
+                ".git/worktrees/feature/commondir",
+                ".worktrees/feature/file.txt",
+                "top.txt"
+            ],
+            "the two pointer files are the only selected files left out"
+        );
+        for report in [&predicted, &real] {
+            let mut listed = report.pointers_not_restored.clone();
+            listed.sort();
+            assert_eq!(listed, expected_pointers, "dry_run = {}", report.dry_run);
+            for path in expected_pointers {
+                assert!(
+                    report.attention.contains(&Attention::PointerNotRestored {
+                        path: path.to_string()
+                    }),
+                    "dry_run = {}: {path} missing from {:?}",
+                    report.dry_run,
+                    report.attention
+                );
+            }
+            // Nothing was wired, so nothing is reported as wired or as missing.
+            assert!(report.rewritten_worktrees.is_empty());
+            assert!(report.missing_worktrees.is_empty());
+            assert!(report.conflicting_worktrees.is_empty());
+            assert!(report.needs_attention());
+        }
+        assert_eq!(predicted.entries_written, real.entries_written);
+
+        // The same selection of a whole restore of the pack still wires them.
+        let whole = restore(&RestoreOptions::new(&archive, dir.path().join("whole")))
+            .expect("restore whole");
+        assert_eq!(whole.rewritten_worktrees, ["feature"]);
+        assert!(whole.pointers_not_restored.is_empty());
+        assert!(whole.selection_patterns.is_empty());
+    }
+
+    /// When the root is itself a worktree its `.git` file is the pointer, and a
+    /// selection that reaches it leaves it unwritten.
+    #[test]
+    fn test_partial_restore_does_not_write_the_root_git_file_of_a_worktree() {
+        let dir = TempDir::new().expect("tempdir");
+        let src = dir.path().join("projects");
+        let (_root, wt) = sibling_worktree(&src);
+        let archive = dir.path().join("proj-feature.pack");
+        pack(&wt, &archive);
+
+        let dest = dir.path().join("out");
+        let report = restore(&RestoreOptions {
+            selection: only(&[".git", "work.txt"]),
+            ..RestoreOptions::new(&archive, &dest)
+        })
+        .expect("restore");
+
+        assert_eq!(files_under(&dest), ["work.txt"]);
+        assert_eq!(report.pointers_not_restored, [".git"]);
+        assert!(
+            report.missing_worktree_parent.is_none(),
+            "no wiring was tried"
+        );
+        assert!(
+            report.attention.contains(&Attention::PointerNotRestored {
+                path: ".git".to_string()
+            }),
+            "{:?}",
+            report.attention
+        );
+    }
+
+    /// A project with a secret in two directories; the pack leaves both behind.
+    fn project_with_two_secrets(dir: &Path) -> PathBuf {
+        let root = dir.join("proj");
+        touch(&root.join("inside/app.toml"), "a");
+        touch(&root.join("inside/.env"), "S=1");
+        touch(&root.join("outside/app.toml"), "b");
+        touch(&root.join("outside/.env"), "S=2");
+        let out = dir.join("proj.pack");
+        pack(&root, &out);
+        out
+    }
+
+    /// The secrets a partial restore reports are the selected ones, in the list
+    /// and in the attention items alike — one function decides, and the two
+    /// cannot disagree.
+    #[test]
+    fn test_partial_restore_reports_only_the_selected_secrets() {
+        let dir = TempDir::new().expect("tempdir");
+        let archive = project_with_two_secrets(dir.path());
+
+        let whole = restore(&RestoreOptions::new(&archive, dir.path().join("whole")))
+            .expect("restore whole");
+        let mut all: Vec<&str> = whole
+            .secrets_not_carried
+            .iter()
+            .map(|s| s.path.as_str())
+            .collect();
+        all.sort();
+        assert_eq!(all, ["inside/.env", "outside/.env"], "both are recorded");
+
+        for dry_run in [true, false] {
+            let report = restore(&RestoreOptions {
+                dry_run,
+                selection: only(&["inside"]),
+                ..RestoreOptions::new(&archive, dir.path().join(format!("part-{dry_run}")))
+            })
+            .expect("restore");
+
+            let listed: Vec<String> = report
+                .secrets_not_carried
+                .iter()
+                .map(|s| s.path.clone())
+                .collect();
+            let items: Vec<String> = report
+                .attention
+                .iter()
+                .filter_map(|a| match a {
+                    Attention::SecretNotCarried { path } => Some(path.clone()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(listed, ["inside/.env"], "dry_run = {dry_run}");
+            assert_eq!(items, listed, "dry_run = {dry_run}: list and items agree");
+            assert!(report.needs_attention());
+
+            // `of_record` asked directly gives the same answer as the report.
+            let record = PackRecord {
+                head: report.manifest.clone(),
+                trailer: TrailerState::Absent,
+            };
+            let selection = only(&["inside"]);
+            let direct: Vec<String> = attention::of_record(&record, Operation::Restore(&selection))
+                .into_iter()
+                .filter_map(|a| match a {
+                    Attention::SecretNotCarried { path } => Some(path),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(direct, listed, "dry_run = {dry_run}");
+        }
+
+        // A selection that reaches no secret raises no secret item.
+        let none = restore(&RestoreOptions {
+            dry_run: true,
+            selection: only(&["inside/app.toml"]),
+            ..RestoreOptions::new(&archive, dir.path().join("none"))
+        })
+        .expect("dry run");
+        assert!(none.secrets_not_carried.is_empty());
+        assert!(none.attention.is_empty(), "{:?}", none.attention);
+        assert!(!none.needs_attention());
+    }
+
+    /// A dropped cache is reported when the selection names it or something
+    /// inside it, and not otherwise.
+    #[test]
+    fn test_partial_restore_reports_only_the_selected_caches() {
+        let dir = TempDir::new().expect("tempdir");
+        let root = dir.path().join("proj");
+        touch(&root.join("a.txt"), "a");
+        touch(&root.join("node_modules/pkg/x"), "bin");
+        let archive = dir.path().join("proj.pack");
+        pack(&root, &archive);
+
+        let caches = |pattern: &str| -> Vec<String> {
+            restore(&RestoreOptions {
+                dry_run: true,
+                selection: only(&[pattern]),
+                ..RestoreOptions::new(&archive, dir.path().join("d"))
+            })
+            .expect("dry run")
+            .regenerable_caches
+            .into_iter()
+            .map(|c| c.path)
+            .collect()
+        };
+        assert!(caches("a.txt").is_empty(), "a selection of one file");
+        assert_eq!(caches("*"), ["node_modules"], "a pattern that names it");
+        assert_eq!(
+            caches("**/a.txt"),
+            ["node_modules"],
+            "a pattern that may reach in"
+        );
+        assert_eq!(caches("**"), ["node_modules"]);
+
+        // A path inside the dropped cache is something the archive knows about:
+        // not an error, nothing to write, and the cache is listed.
+        assert_eq!(caches("node_modules/pkg/x"), ["node_modules"]);
+
+        // A path nowhere in the archive is still refused.
+        let refused = restore(&RestoreOptions {
+            dry_run: true,
+            selection: only(&["node_modules2/pkg/x"]),
+            ..RestoreOptions::new(&archive, dir.path().join("d"))
+        });
+        assert!(
+            matches!(refused, Err(PackError::UnmatchedPatterns { .. })),
+            "{refused:?}"
+        );
+    }
+
+    /// A mistyped `**/…` pattern is refused even when the pack dropped a cache:
+    /// reaching a cache only through a leading `**` is not "the archive knows
+    /// about it", or every such typo would succeed and write nothing.
+    #[test]
+    fn test_globstar_typo_is_refused_despite_a_dropped_cache() {
+        let dir = TempDir::new().expect("tempdir");
+        let root = dir.path().join("proj");
+        touch(&root.join("a.txt"), "a");
+        touch(&root.join("node_modules/pkg/x"), "bin");
+        let archive = dir.path().join("proj.pack");
+        pack(&root, &archive);
+
+        for dry_run in [true, false] {
+            let dest = dir.path().join(format!("d-{dry_run}"));
+            let refused = restore(&RestoreOptions {
+                dry_run,
+                selection: only(&["**/a.txtt"]),
+                ..RestoreOptions::new(&archive, &dest)
+            });
+            assert!(
+                matches!(refused, Err(PackError::UnmatchedPatterns { .. })),
+                "dry_run = {dry_run}: {refused:?}"
+            );
+            assert!(!dest.exists(), "dry_run = {dry_run}");
+        }
+    }
+
+    /// Asking for a secret the pack deliberately did not carry is not "no such
+    /// path": the restore succeeds, writes nothing for it, and reports the secret
+    /// the way any restore does. A pattern that matches nothing at all is still
+    /// refused.
+    #[test]
+    fn test_restoring_only_a_recorded_secret_is_reported_not_refused() {
+        let dir = TempDir::new().expect("tempdir");
+        let archive = project_with_two_secrets(dir.path());
+
+        for dry_run in [true, false] {
+            let dest = dir.path().join(format!("out-{dry_run}"));
+            let report = restore(&RestoreOptions {
+                dry_run,
+                selection: only(&["inside/.env"]),
+                ..RestoreOptions::new(&archive, &dest)
+            })
+            .unwrap_or_else(|e| panic!("dry_run = {dry_run}: {e:?}"));
+
+            assert_eq!(report.entries_written, 0, "dry_run = {dry_run}");
+            if !dry_run {
+                assert!(files_under(&dest).is_empty(), "nothing was written");
+            }
+            let listed: Vec<&str> = report
+                .secrets_not_carried
+                .iter()
+                .map(|s| s.path.as_str())
+                .collect();
+            assert_eq!(listed, ["inside/.env"], "dry_run = {dry_run}");
+            assert!(
+                report.attention.contains(&Attention::SecretNotCarried {
+                    path: "inside/.env".to_string()
+                }),
+                "dry_run = {dry_run}: {:?}",
+                report.attention
+            );
+            assert_eq!(report.outcome(), Outcome::Attention, "dry_run = {dry_run}");
+        }
+
+        // Beside a real match, a pattern matching nothing is still the error,
+        // and it is the only one named.
+        let err = restore(&RestoreOptions {
+            dry_run: true,
+            selection: only(&["inside/.env", "inside/app.toml", "inside/nothing"]),
+            ..RestoreOptions::new(&archive, dir.path().join("never"))
+        })
+        .expect_err("refuse");
+        match err {
+            PackError::UnmatchedPatterns { patterns } => {
+                assert_eq!(patterns, ["inside/nothing"]);
+            }
+            other => panic!("expected UnmatchedPatterns, got {other:?}"),
+        }
+        assert!(!dir.path().join("never").exists());
+    }
+
+    /// The same for a path the trailer says was lost while packing.
+    #[test]
+    fn test_restoring_only_a_dropped_path_is_reported_not_refused() {
+        let dir = TempDir::new().expect("tempdir");
+        let root = fs::canonicalize(dir.path())
+            .expect("canonicalize")
+            .join("proj");
+        touch(&root.join("a.txt"), "a");
+        touch(&root.join("gone.txt"), "g");
+        let out = dir.path().join("proj.pack");
+        let opts = CreateOptions::new(&root, &out, "0.25.0");
+        let scanned = crate::scan::scan_with(&root, &opts.rules).expect("scan");
+        fs::remove_file(root.join("gone.txt")).expect("remove");
+        crate::create::create_from_scan(&opts, &root, &scanned).expect("create");
+
+        let report = restore(&RestoreOptions {
+            dry_run: true,
+            selection: only(&["gone.txt"]),
+            ..RestoreOptions::new(&out, dir.path().join("d"))
+        })
+        .expect("a recorded dropped path is not unmatched");
+        assert_eq!(report.entries_written, 0);
+        assert!(
+            report.attention.iter().any(
+                |a| matches!(a, Attention::DroppedDuringPack { path, .. } if path == "gone.txt")
+            ),
+            "{:?}",
+            report.attention
+        );
+    }
+
+    /// Whether a pattern reaches *inside* a directory that is not in the
+    /// payload, which is how a dropped cache is selected.
+    #[test]
+    fn test_selection_reaches_inside_a_directory() {
+        // (pattern, reaches `node_modules` as a report reads it, reaches it by
+        // name)
+        for (pattern, through_globstar, named) in [
+            ("node_modules", true, true),
+            ("node_modules/pkg/x", true, true),
+            ("node_modules/*/x", true, true),
+            ("**/x", true, false),
+            ("node_modules/**", true, true),
+            ("n*", true, true),
+            ("src", false, false),
+            ("src/node_modules", false, false),
+            ("node_modules2/x", false, false),
+            ("a/b/c", false, false),
+        ] {
+            let selection = only(&[pattern]);
+            assert_eq!(
+                selection.selects_cache("node_modules", Reach::ThroughGlobstar),
+                through_globstar,
+                "{pattern} through a `**`"
+            );
+            assert_eq!(
+                selection.selects_cache("node_modules", Reach::Named),
+                named,
+                "{pattern} by name"
+            );
+        }
+        assert!(only(&["a/b/c"]).selects_cache("a/b", Reach::Named));
+        assert!(!only(&["a/b/c"]).selects_cache("a/x", Reach::Named));
+        assert!(Selection::All.selects_cache("anything", Reach::Named));
+    }
+
+    /// A pattern that reaches a dropped cache only through a leading `**` does
+    /// not make the selection "known": it matches nothing the archive says, and
+    /// is refused, while the report would still list the cache for a selection
+    /// that is otherwise valid.
+    #[test]
+    fn test_a_leading_globstar_does_not_make_a_pattern_known_through_a_cache() {
+        let dir = TempDir::new().expect("tempdir");
+        let root = dir.path().join("proj");
+        touch(&root.join("a.txt"), "a");
+        touch(&root.join("node_modules/pkg/x"), "bin");
+        let archive = dir.path().join("proj.pack");
+        pack(&root, &archive);
+
+        let err = restore(&RestoreOptions {
+            dry_run: true,
+            selection: only(&["**/nope.rs"]),
+            ..RestoreOptions::new(&archive, dir.path().join("d"))
+        })
+        .expect_err("`**/nope.rs` names nothing");
+        assert!(
+            matches!(err, PackError::UnmatchedPatterns { .. }),
+            "{err:?}"
+        );
+    }
+
+    /// A partial dry run and the real restore of the same selection build the
+    /// same set: the same `entries_written`, the same files on disk as the
+    /// prediction names, the same symlink, hard link and pointer lists.
+    #[test]
+    fn test_partial_dry_run_and_restore_choose_the_same_set() {
+        let dir = TempDir::new().expect("tempdir");
+        let root = dir.path().join("proj");
+        project_with_inner_worktree(&root);
+        touch(&root.join("src/main.rs"), "m");
+        touch(&root.join("src/util/mod.rs"), "u");
+        touch(&root.join("src/util/deep/x.rs"), "x");
+        touch(&root.join("docs/guide.md"), "g");
+        touch(&root.join("other/keep.txt"), "k");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/nonexistent/lds-a", root.join("src/link"))
+                .expect("symlink");
+            std::os::unix::fs::symlink("/nonexistent/lds-b", root.join("other/link"))
+                .expect("symlink");
+        }
+        let archive = dir.path().join("proj.pack");
+        pack(&root, &archive);
+
+        let entry_dirs = real_entry_dirs(&archive);
+        let pointer_files = [".git/worktrees/feature/gitdir", ".worktrees/feature/.git"];
+        for (n, patterns) in [
+            vec!["src"],
+            vec!["src/**/*.rs", "docs"],
+            vec!["src/*.rs", ".worktrees/feature", ".git/worktrees/feature"],
+            vec!["top.txt", "other/keep.txt"],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let label = format!("{patterns:?}");
+            let selection = only(&patterns);
+
+            let predicted = restore(&RestoreOptions {
+                dry_run: true,
+                selection: selection.clone(),
+                ..RestoreOptions::new(&archive, dir.path().join("dry"))
+            })
+            .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+
+            let dest = dir.path().join(format!("real-{n}"));
+            let real = restore(&RestoreOptions {
+                selection: selection.clone(),
+                ..RestoreOptions::new(&archive, &dest)
+            })
+            .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+
+            assert_eq!(predicted.entries_written, real.entries_written, "{label}");
+            assert_eq!(
+                predicted.pointers_not_restored, real.pointers_not_restored,
+                "{label}"
+            );
+            let paths = |r: &RestoreReport| -> Vec<String> {
+                r.dangling_symlinks.iter().map(|s| s.path.clone()).collect()
+            };
+            assert_eq!(paths(&predicted), paths(&real), "{label}");
+            assert_eq!(
+                predicted.hard_links_not_created.len(),
+                real.hard_links_not_created.len(),
+                "{label}"
+            );
+
+            // What the selection should take, worked out from the payload list:
+            // the files and links on disk are exactly those, less the pointer
+            // files, and the prediction counts them plus the directories chosen.
+            let listed = crate::inspect::list_payload_paths(&archive).expect("list");
+            let chosen: Vec<&String> = listed.iter().filter(|p| selection.matches(p)).collect();
+            let mut expected_files: Vec<String> = chosen
+                .iter()
+                .filter(|p| !entry_dirs.contains(p.as_str()))
+                .filter(|p| !pointer_files.contains(&p.as_str()))
+                .map(|p| p.to_string())
+                .collect();
+            expected_files.sort();
+            assert_eq!(files_under(&dest), expected_files, "{label}");
+            let chosen_dirs = chosen
+                .iter()
+                .filter(|p| entry_dirs.contains(p.as_str()))
+                .count();
+            assert_eq!(
+                predicted.entries_written,
+                (expected_files.len() + chosen_dirs) as u64,
+                "{label}"
+            );
+            assert!(!expected_files.is_empty(), "{label}: a non-trivial case");
+        }
+    }
+
+    /// The directories the archive lists as entries of their own.
+    fn real_entry_dirs(archive: &Path) -> BTreeSet<String> {
+        let file = File::open(archive).expect("open");
+        let mut tar = tar::Archive::new(zstd::stream::Decoder::new(file).expect("zstd"));
+        tar.entries()
+            .expect("entries")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.header().entry_type() == tar::EntryType::Directory)
+            .filter_map(|e| {
+                let path = e.path().ok()?.to_path_buf();
+                let rel = path.strip_prefix(PAYLOAD_PREFIX).ok()?.to_path_buf();
+                Some(rel_key(&rel))
+            })
+            .collect()
+    }
+
+    /// Dangling links are checked for the selected links only.
+    #[cfg(unix)]
+    #[test]
+    fn test_partial_restore_checks_only_the_selected_symlinks() {
+        let dir = TempDir::new().expect("tempdir");
+        let root = dir.path().join("proj");
+        touch(&root.join("a/file.txt"), "a");
+        touch(&root.join("b/file.txt"), "b");
+        std::os::unix::fs::symlink("/nonexistent/lds-target-a", root.join("a/link"))
+            .expect("symlink");
+        std::os::unix::fs::symlink("/nonexistent/lds-target-b", root.join("b/link"))
+            .expect("symlink");
+        let archive = dir.path().join("proj.pack");
+        pack(&root, &archive);
+
+        for dry_run in [true, false] {
+            let report = restore(&RestoreOptions {
+                dry_run,
+                selection: only(&["b"]),
+                ..RestoreOptions::new(&archive, dir.path().join(format!("out-{dry_run}")))
+            })
+            .expect("restore");
+            let links: Vec<&str> = report
+                .dangling_symlinks
+                .iter()
+                .map(|s| s.path.as_str())
+                .collect();
+            assert_eq!(links, ["b/link"], "dry_run = {dry_run}");
+        }
+
+        // A relative link whose target is in the pack but not selected will
+        // dangle, and the prediction says so.
+        let rel_root = dir.path().join("rel");
+        touch(&rel_root.join("target.txt"), "t");
+        std::os::unix::fs::symlink("target.txt", rel_root.join("link")).expect("symlink");
+        let rel_archive = dir.path().join("rel.pack");
+        pack(&rel_root, &rel_archive);
+        let predicted = restore(&RestoreOptions {
+            dry_run: true,
+            selection: only(&["link"]),
+            ..RestoreOptions::new(&rel_archive, dir.path().join("rel-out"))
+        })
+        .expect("dry run");
+        assert_eq!(predicted.dangling_symlinks.len(), 1);
+        let real = restore(&RestoreOptions {
+            selection: only(&["link"]),
+            ..RestoreOptions::new(&rel_archive, dir.path().join("rel-real"))
+        })
+        .expect("restore");
+        assert_eq!(real.dangling_symlinks.len(), 1, "and so does the restore");
+    }
+
+    /// Hard links are reported for the selected ones only.
+    #[cfg(unix)]
+    #[test]
+    fn test_partial_restore_reports_only_the_selected_hard_links() {
+        let dir = TempDir::new().expect("tempdir");
+        let archive = dir.path().join("linky.pack");
+        craft_archive(&archive, |tar| {
+            add_file(tar, "payload/keep.txt", b"k");
+            for name in ["payload/a/link", "payload/b/link"] {
+                let mut h = tar::Header::new_gnu();
+                h.set_entry_type(tar::EntryType::Link);
+                h.set_size(0);
+                h.set_mode(0o644);
+                h.set_cksum();
+                tar.append_link(&mut h, name, "/somewhere/else")
+                    .expect("hard link entry");
+            }
+        });
+
+        for dry_run in [true, false] {
+            let report = restore(&RestoreOptions {
+                dry_run,
+                selection: only(&["a", "keep.txt"]),
+                ..RestoreOptions::new(&archive, dir.path().join(format!("out-{dry_run}")))
+            })
+            .expect("restore");
+            let links: Vec<&str> = report
+                .hard_links_not_created
+                .iter()
+                .map(|h| h.path.as_str())
+                .collect();
+            assert_eq!(links, ["a/link"], "dry_run = {dry_run}");
+            assert_eq!(report.entries_written, 1, "dry_run = {dry_run}");
+        }
+    }
+
+    /// What the trailer says was lost is reported for the selected paths only.
+    #[test]
+    fn test_partial_restore_reports_only_the_selected_trailer_items() {
+        use crate::trailer::DropCause;
+
+        let dir = TempDir::new().expect("tempdir");
+        let root = fs::canonicalize(dir.path())
+            .expect("canonicalize")
+            .join("proj");
+        touch(&root.join("d/a.txt"), "a");
+        touch(&root.join("d/b.txt"), "b");
+        touch(&root.join("e/c.txt"), "c");
+        touch(&root.join("e/d.txt"), "d");
+        let out = dir.path().join("proj.pack");
+        let opts = CreateOptions::new(&root, &out, "0.25.0");
+        let scanned = crate::scan::scan_with(&root, &opts.rules).expect("scan");
+        fs::remove_file(root.join("d/b.txt")).expect("remove");
+        fs::remove_file(root.join("e/d.txt")).expect("remove");
+        crate::create::create_from_scan(&opts, &root, &scanned).expect("create");
+
+        let dropped = |patterns: &[&str]| -> Vec<String> {
+            restore(&RestoreOptions {
+                dry_run: true,
+                selection: only(patterns),
+                ..RestoreOptions::new(&out, dir.path().join("d"))
+            })
+            .expect("dry run")
+            .attention
+            .into_iter()
+            .filter_map(|a| match a {
+                Attention::DroppedDuringPack { path, cause } => {
+                    assert_eq!(cause, DropCause::Vanished);
+                    Some(path)
+                }
+                _ => None,
+            })
+            .collect()
+        };
+        assert_eq!(dropped(&["d"]), ["d/b.txt"]);
+        assert_eq!(dropped(&["e/c.txt"]), Vec::<String>::new());
+        assert_eq!(dropped(&["d", "e"]), ["d/b.txt", "e/d.txt"]);
     }
 }

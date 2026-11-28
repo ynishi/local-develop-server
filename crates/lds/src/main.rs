@@ -2532,6 +2532,8 @@ misread as \"every link here is fine\" when it means \"every link I was shown is
             dest: PathBuf::from(req.into),
             force: req.force.unwrap_or(false),
             dry_run: req.dry_run.unwrap_or(false),
+            // The tool restores the whole pack; a partial restore is the CLI's.
+            selection: lds_pack::Selection::All,
         };
 
         let report = spawn_blocking(move || lds_pack::restore(&opts))
@@ -3244,6 +3246,39 @@ answers what a restore would do — which files would be replaced, which would
 survive, which symlinks would land dangling *here* — before the first byte is
 written, and does not require `force` even over an existing destination.
 
+## Restoring part of a pack
+
+`lds pack restore <archive> [PATHS]...` restores only what the paths select
+(the `pack_restore` tool always restores the whole pack). Each path is a glob
+relative to the project root, written with `/`: `*` and `?` stay within one path
+component, so `src/*.rs` matches `src/a.rs` but not `src/x/b.rs`, and `**`
+crosses components, so `src/**/*.rs` matches both. A directory selects everything
+under it — `src` and `src/**` choose the same entries.
+
+A pattern that matches nothing the archive knows about is an error, and nothing is
+written — not even the destination directory — for a dry run and a real restore
+alike, so a typo cannot turn into a restore of something else. "Knows about"
+includes what the pack records as left out: a pattern that names only a secret it
+did not carry, a cache it dropped, or a path that changed or vanished while it was
+made is not an error — nothing is written for it, and it is reported in
+`secrets_not_carried`, `regenerable_caches` or `attention` like any restore
+reports it. `--dry-run` names the same entries the restore would write:
+`entries_written` is the number selected.
+
+A partial restore wires no worktree. The pointer files — `.git/worktrees/<name>/gitdir`,
+an included worktree's own `.git`, and the root's `.git` file when the pack is
+itself a worktree — name absolute paths on the machine the pack came from, and
+putting one into a tree that holds only part of a project would break whatever
+worktree is already there. A selection that reaches one leaves it unwritten and
+lists it in `pointers_not_restored`, and as a `pointer_not_restored` item in
+`attention`; restore the whole pack to have them rewritten for the new location.
+`would_remain` is empty (everything the selection leaves alone stays, by
+definition), and `would_overwrite`, `dangling_symlinks`, `hard_links_not_created`,
+`secrets_not_carried`, `regenerable_caches` and the items the pack recorded as
+changed or dropped while it was made are limited to the selection.
+`selection_patterns` on the result says which patterns the restore was limited
+to; empty means the whole archive.
+
 ## Worktrees
 
 A registered worktree is wired with two absolute paths: the repository's
@@ -3301,6 +3336,8 @@ if it is what you expect.
 | `missing_worktrees` | restore | registered checkouts not on this machine — restore their packs and the wiring completes |
 | `conflicting_worktrees` | restore | the counterpart's place is occupied by something that is not this worktree's other half; nothing was written there |
 | `missing_worktree_parent` | restore | this pack is a worktree and its repository is not beside it, so the restored tree has no repository at all |
+| `selection_patterns` | restore | the patterns a partial restore was limited to; empty means the whole archive |
+| `pointers_not_restored` | restore | worktree pointer files the selection matched and a partial restore did not write; restore the whole pack to have them rewritten |
 | `no_link_report_applied` | inspect / create | `no_link_report` rules that actually kept links out of `symlinks`; absent means nothing was filtered |
 | `command_line_rules` | inspect / create | rules given on the command line for that one run (`secret_globs`, `cache_dirs`, `keep`, `no_link_report`); all empty means only config and built-ins applied |
 | `kept_over_secret` | inspect / create | files a `keep` glob carried past a secret rule — the only way a secret-matching file is inside the archive |

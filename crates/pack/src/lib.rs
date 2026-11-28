@@ -100,7 +100,9 @@ pub use manifest::{
     WorktreeRecord,
 };
 pub use record::{PackRecord, TrailerState, TrailerSummary};
-pub use restore::{HardLinkRecord, RestoreOptions, RestoreReport, WorktreeConflict, restore};
+pub use restore::{
+    HardLinkRecord, RestoreOptions, RestoreReport, Selection, WorktreeConflict, restore,
+};
 pub use rules::{DEFAULT_CACHE_DIRS, DEFAULT_KEEP, DEFAULT_SECRET_GLOBS, PackRules, RuleOverrides};
 pub use scan::{EntryClass, FileId, Scan, scan, scan_with};
 pub use trailer::{ChangeKind, ChangedRecord, DropCause, DroppedRecord, describe_changes};

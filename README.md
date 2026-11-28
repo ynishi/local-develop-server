@@ -117,6 +117,7 @@ lds pack verify p.pack                 # read it all; check it against its own d
 lds pack restore p.pack --into ~/dest
 lds pack restore p.pack --into ~/proj --dry-run # predict the restore
 lds pack restore p.pack --into ~/proj --force   # restore over a working copy
+lds pack restore p.pack --into "$HOME/dest" src/main.rs 'docs/**/*.md'   # only these
 ```
 
 `create` writes the archive beside the output path and renames it into place
@@ -149,6 +150,17 @@ symlinks land dangling, which worktree pointers get rewritten.
 **overwrites without wiping**: pack entries replace their counterparts, and files
 already there that the pack does not carry are left alone. A restored backup can
 therefore end up dirtier than the machine the pack came from.
+
+Paths after the archive restore only what they select: `restore p.pack --into d
+src/main.rs` writes that one file. They are globs relative to the project root —
+`*` stays within one path component, `**` crosses them — and a directory selects
+everything under it. A pattern that matches nothing the archive knows about is an
+error and nothing is written; one that names only a secret the pack did not carry
+(or another path it records as left out) writes nothing for it and is reported
+instead. `--dry-run` names the entries a restore would write. A partial restore
+wires no worktree: a worktree pointer file it was asked for is left unwritten
+(it names paths on the machine the pack came from) and listed in
+`pointers_not_restored`, so restore the whole pack when you need worktrees back.
 
 ### Using it from a script
 

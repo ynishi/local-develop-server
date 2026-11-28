@@ -31,6 +31,26 @@ pub enum PackError {
         message: String,
     },
 
+    /// A partial restore named patterns that match nothing the archive knows
+    /// about: no payload path, and no secret, cache or lost path it records.
+    ///
+    /// A pattern that reaches only a recorded path is not this error — the
+    /// archive says that path was deliberately not carried, and the restore
+    /// reports it instead.
+    ///
+    /// Returned before the destination is created or anything is written, for a
+    /// dry run and a real restore alike: a selection that matches nothing is
+    /// almost always a typo, and extracting "the rest" of it would hand back a
+    /// restore the caller did not ask for.
+    #[error(
+        "nothing in the archive matches {}; nothing was written",
+        patterns.iter().map(|p| format!("'{p}'")).collect::<Vec<_>>().join(", ")
+    )]
+    UnmatchedPatterns {
+        /// The patterns, as given, that matched nothing the archive knows about.
+        patterns: Vec<String>,
+    },
+
     /// The manifest could not be serialized.
     #[error("manifest serialize error: {0}")]
     ManifestSerialize(#[from] toml::ser::Error),

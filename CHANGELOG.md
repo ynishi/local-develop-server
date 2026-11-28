@@ -45,9 +45,27 @@ All notable changes to this project will be documented in this file.
   `command_line_rules` key, also returned by `pack create --json`, `pack
   inspect --json` and the MCP results; the key is absent from the manifest when
   no flag was given. The MCP `pack_create` tool is unchanged (#4)
+- `lds pack restore <archive> [PATHS]...` restores only what the paths select.
+  Paths are globs relative to the project root (`*` stays within one path
+  component, `**` crosses them) and a directory selects everything under it.
+  `--dry-run` names the same entries the restore would write. A pattern that
+  matches nothing the archive knows about is an error and nothing is written,
+  the destination directory included; one that names only a secret the pack did
+  not carry (or a cache or lost path it records) writes nothing for it and is
+  reported in the usual lists and attention items. A partial restore wires no worktree: a worktree pointer
+  file the selection reaches is left unwritten and listed in the result's new
+  `pointers_not_restored` (and as a `pointer_not_restored` attention item);
+  `would_remain` is empty and the other lists are limited to the selection. The
+  result also gains `selection_patterns`, empty for a whole restore. The MCP
+  `pack_restore` tool still restores the whole pack (#4)
 
 ### Changed
 
+- `RestoreOptions` has a new public field `selection` (`Selection::All` from
+  `RestoreOptions::new`), `RestoreReport` gains `selection_patterns` and
+  `pointers_not_restored`, `Attention` gains `PointerNotRestored`, and
+  `Operation::Restore` now carries the `Selection` it is for, so code that builds
+  these with a struct literal or matches them exhaustively must be updated (#4)
 - The `pack_create`, `pack_restore` and `pack_inspect` MCP tools now return
   structured content with an output schema, as `pack_verify` does, in place of
   a hand-written key list in the description. The text content is the same

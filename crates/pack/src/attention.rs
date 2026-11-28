@@ -19,15 +19,15 @@
 //!
 //! | item | create | inspect | verify | restore |
 //! |---|---|---|---|---|
-//! | `SecretNotCarried` | yes | yes | - | yes |
+//! | `SecretNotCarried` | yes | yes | - | yes (the selected ones, in a partial restore) |
 //! | `SecretInCache` | yes | yes | - | - |
 //! | `OutsideSymlink` | yes | yes | - | - (restore tests `DanglingSymlink` here) |
 //! | `WorktreePackedSeparately`, `IsWorktree` | yes | yes | - | - (restore tests `MissingWorktree` and friends here) |
-//! | `ChangedDuringPack` | yes (trailer read) | yes (trailer read) | yes (trailer read) | yes (trailer read) |
-//! | `DroppedDuringPack` | yes (trailer read) | yes (trailer read) | yes (trailer read) | yes (trailer read) |
+//! | `ChangedDuringPack` | yes (trailer read) | yes (trailer read) | yes (trailer read) | yes (trailer read; the selected ones) |
+//! | `DroppedDuringPack` | yes (trailer read) | yes (trailer read) | yes (trailer read) | yes (trailer read; the selected ones) |
 //! | `TrailerUnreadable` (trailer present, broken) | - | yes | - (a failed check) | yes |
 //! | `Unverifiable` | - | - | verify adds it | - |
-//! | restore's own items | - | - | - | restore adds them |
+//! | restore's own items, `PointerNotRestored` included | - | - | - | restore adds them |
 //!
 //! `kept_over_secret`, `skipped_special` and `skipped_noise` appear nowhere:
 //! each is a decision someone made or debris nobody acts on, already recorded in
@@ -39,6 +39,7 @@
 
 use crate::integrity::UnverifiableReason;
 use crate::record::{PackRecord, TrailerState};
+use crate::restore::{Selection, selected_records};
 use crate::trailer::{ChangeKind, DropCause};
 
 /// One thing a caller should look at after an operation.
@@ -167,25 +168,30 @@ pub enum Attention {
         /// A command that would create the link.
         command: String,
     },
+    /// A worktree pointer file the selection matched and a partial restore did
+    /// not write, because it names absolute paths on the machine the pack came
+    /// from and a partial restore wires nothing.
+    PointerNotRestored {
+        /// Path relative to the restored root.
+        path: String,
+    },
 }
 
 /// The operation an attention list is for.
 ///
 /// The same archive record yields different items depending on who is asking;
 /// see the table in the module docs.
-///
-/// Partial restore is not modelled yet: [`Operation::Restore`] means the whole
-/// archive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Operation {
+pub enum Operation<'a> {
     /// `create`: the archive that was just written (or would be).
     Create,
     /// `inspect`: an archive as it stands.
     Inspect,
     /// `verify`: an integrity check.
     Verify,
-    /// `restore`: unpacking the whole archive.
-    Restore,
+    /// `restore`: unpacking the part of the archive the selection names. Under
+    /// [`Selection::All`] that is all of it.
+    Restore(&'a Selection),
 }
 
 /// How an operation ended, as far as an unattended caller is concerned.
@@ -232,13 +238,24 @@ impl Outcome {
 /// Items that depend on the trailer appear only when it was read
 /// ([`TrailerState::Read`]); a head-only reader gets the head's items and
 /// nothing is implied about the rest.
-pub fn of_record(record: &PackRecord, op: Operation) -> Vec<Attention> {
+pub fn of_record(record: &PackRecord, op: Operation<'_>) -> Vec<Attention> {
     let head = &record.head;
     let mut items = Vec::new();
 
+    // Which of the record's secrets and trailer items count is decided in one
+    // place, [`selected_records`]; only a restore narrows it, and every other
+    // operation asks for the whole record.
+    let whole = Selection::All;
+    let selection = match op {
+        Operation::Restore(selection) => selection,
+        Operation::Create | Operation::Inspect | Operation::Verify => &whole,
+    };
+    let selected = selected_records(record, selection);
+
     let secrets = |items: &mut Vec<Attention>| {
         items.extend(
-            head.skipped_secret
+            selected
+                .secrets
                 .iter()
                 .map(|s| Attention::SecretNotCarried {
                     path: s.path.clone(),
@@ -273,12 +290,12 @@ pub fn of_record(record: &PackRecord, op: Operation) -> Vec<Attention> {
                 });
             }
         }
-        Operation::Restore => secrets(&mut items),
+        Operation::Restore(_) => secrets(&mut items),
         Operation::Verify => {}
     }
 
     match &record.trailer {
-        TrailerState::Read(trailer) => {
+        TrailerState::Read(_) => {
             // A path whose only change is that the scan's file was replaced by
             // another is recorded but not an item. What was packed is a complete
             // read of the file that replaced it — typically an editor's
@@ -286,8 +303,8 @@ pub fn of_record(record: &PackRecord, op: Operation) -> Vec<Attention> {
             // bury the changes that matter (zero padding, a file written in
             // place) in a tree where editors are busy.
             items.extend(
-                trailer
-                    .changed_during_pack
+                selected
+                    .changed
                     .iter()
                     .filter(|c| c.changes != [ChangeKind::ReplacedSinceScan])
                     .map(|c| Attention::ChangedDuringPack {
@@ -295,19 +312,22 @@ pub fn of_record(record: &PackRecord, op: Operation) -> Vec<Attention> {
                         changes: c.changes.clone(),
                     }),
             );
-            items.extend(trailer.dropped_during_pack.iter().map(|d| {
-                Attention::DroppedDuringPack {
-                    path: d.path.clone(),
-                    cause: d.cause.clone(),
-                }
-            }));
+            items.extend(
+                selected
+                    .dropped
+                    .iter()
+                    .map(|d| Attention::DroppedDuringPack {
+                        path: d.path.clone(),
+                        cause: d.cause.clone(),
+                    }),
+            );
         }
         // A trailer that is there and broken cannot be told apart from one that
         // lost paths, so an operation that reads it for those says it could not.
         // Verify judges the same trailer as a failed check, in its own words; a
         // run that has just written the trailer cannot have a broken one.
         TrailerState::Unreadable { detail } => {
-            if matches!(op, Operation::Inspect | Operation::Restore) {
+            if matches!(op, Operation::Inspect | Operation::Restore(_)) {
                 items.push(Attention::TrailerUnreadable {
                     detail: detail.clone(),
                 });
@@ -327,6 +347,9 @@ mod tests {
     };
     use crate::record::TrailerSummary;
     use crate::trailer::{ChangedRecord, DroppedRecord};
+
+    /// The whole archive, as a restore without a selection sees it.
+    const ALL: &Selection = &Selection::All;
 
     fn skip(path: &str) -> SkipRecord {
         SkipRecord {
@@ -581,7 +604,7 @@ mod tests {
     fn test_restore_gets_secrets_and_dropped_only() {
         let items = of_record(
             &record(TrailerState::Read(summary_with_drop())),
-            Operation::Restore,
+            Operation::Restore(ALL),
         );
         assert_eq!(
             items,
@@ -602,7 +625,7 @@ mod tests {
                 Operation::Create,
                 Operation::Inspect,
                 Operation::Verify,
-                Operation::Restore,
+                Operation::Restore(ALL),
             ] {
                 let items = of_record(&record(state.clone()), op);
                 assert!(
@@ -625,7 +648,7 @@ mod tests {
             Operation::Create,
             Operation::Inspect,
             Operation::Verify,
-            Operation::Restore,
+            Operation::Restore(ALL),
         ] {
             assert_eq!(of_record(&read, op), vec![grew()], "{op:?}");
         }
@@ -681,7 +704,7 @@ mod tests {
             Operation::Create,
             Operation::Inspect,
             Operation::Verify,
-            Operation::Restore,
+            Operation::Restore(ALL),
         ] {
             assert_eq!(
                 of_record(&record, op),
@@ -712,7 +735,7 @@ mod tests {
             Operation::Create,
             Operation::Inspect,
             Operation::Verify,
-            Operation::Restore,
+            Operation::Restore(ALL),
         ] {
             assert_eq!(
                 of_record(&record, op),
@@ -732,7 +755,7 @@ mod tests {
             Operation::Create,
             Operation::Inspect,
             Operation::Verify,
-            Operation::Restore,
+            Operation::Restore(ALL),
         ] {
             assert!(of_record(&quiet, op).is_empty(), "{op:?}");
             assert_eq!(
@@ -751,7 +774,7 @@ mod tests {
             Operation::Create,
             Operation::Inspect,
             Operation::Verify,
-            Operation::Restore,
+            Operation::Restore(ALL),
         ] {
             let items = of_record(&record(TrailerState::Read(summary_with_drop())), op);
             for item in &items {
@@ -780,7 +803,7 @@ mod tests {
             Operation::Create,
             Operation::Inspect,
             Operation::Verify,
-            Operation::Restore,
+            Operation::Restore(ALL),
         ] {
             assert!(
                 !of_record(&record(TrailerState::Absent), op)
@@ -801,7 +824,7 @@ mod tests {
         let item = Attention::TrailerUnreadable {
             detail: "garbled".to_string(),
         };
-        for op in [Operation::Inspect, Operation::Restore] {
+        for op in [Operation::Inspect, Operation::Restore(ALL)] {
             assert!(
                 of_record(&record(state.clone()), op).contains(&item),
                 "{op:?}"

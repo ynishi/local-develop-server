@@ -12,7 +12,7 @@ use clap::{Parser, Subcommand};
 use lds_core::config::{Config, tilde_expand};
 use lds_pack::{
     Attention, CreateOptions, Manifest, Outcome, PackRules, RestoreOptions, RestoreReport,
-    RuleOverrides,
+    RuleOverrides, Selection,
 };
 
 use crate::pack_report::{
@@ -85,9 +85,17 @@ pub enum PackAction {
         exit_code: bool,
     },
     /// Restore a pack into a directory.
+    ///
+    /// Give paths or globs after the archive to restore only what they select.
     Restore {
         /// Archive to restore.
         archive: String,
+        /// Restore only these paths or globs (relative to the project root; a
+        /// directory selects everything under it). `*` stays within one path
+        /// component, `**` crosses them. Default: the whole archive. A pattern
+        /// that matches nothing is an error and nothing is written.
+        #[arg(value_name = "PATHS")]
+        paths: Vec<String>,
         /// Destination directory (default: the project name, here).
         #[arg(long)]
         into: Option<String>,
@@ -310,12 +318,21 @@ fn handle_pack(action: PackAction) -> Result<u8> {
         ),
         PackAction::Restore {
             archive,
+            paths,
             into,
             force,
             dry_run,
             json,
             exit_code: flag,
-        } => cmd_pack_restore(&archive, into, force, dry_run, Format::of(json), flag),
+        } => cmd_pack_restore(
+            &archive,
+            &paths,
+            into,
+            force,
+            dry_run,
+            Format::of(json),
+            flag,
+        ),
         PackAction::Inspect {
             archive,
             files,
@@ -436,8 +453,11 @@ fn cmd_pack_create(
 }
 
 /// `pack restore`: unpack, repair worktree pointers, report what needs attention.
+///
+/// With `paths`, only what they select is restored and no worktree is wired.
 fn cmd_pack_restore(
     archive: &str,
+    paths: &[String],
     into: Option<String>,
     force: bool,
     dry_run: bool,
@@ -445,6 +465,7 @@ fn cmd_pack_restore(
     exit_flag: bool,
 ) -> Result<u8> {
     let archive = resolve_arg_path(archive)?;
+    let selection = Selection::only(paths).context("invalid path pattern")?;
 
     let dest = match into {
         Some(raw) => resolve_arg_path(&raw)?,
@@ -462,6 +483,7 @@ fn cmd_pack_restore(
         dest,
         force,
         dry_run,
+        selection,
     };
     let report = lds_pack::restore(&opts).context("failed to restore pack")?;
     let code = exit_code(report.outcome(), exit_flag);
@@ -470,24 +492,39 @@ fn cmd_pack_restore(
         return Ok(code);
     }
 
+    // A partial restore says so on its first line; a whole one reads as ever.
+    let partial = match report.selection_patterns.len() {
+        0 => None,
+        n => Some(format!("partial: {n} pattern(s)")),
+    };
     if report.dry_run {
         println!(
-            "dry run: restore {} -> {} (nothing written)",
+            "dry run: restore {} -> {} ({}nothing written)",
             archive.display(),
-            report.dest.display()
+            report.dest.display(),
+            partial.as_ref().map_or(String::new(), |p| format!("{p}, "))
         );
         println!("  would write {} entries", report.entries_written);
         if report.destination_exists {
+            // Every file the selection leaves alone stays, by definition, so a
+            // partial restore does not count them.
+            let remain = if partial.is_some() {
+                String::new()
+            } else {
+                format!(", {} would remain untouched", report.would_remain.len())
+            };
             println!(
-                "  destination exists: {} file(s) would be replaced, {} would remain untouched{}",
+                "  destination exists: {} file(s) would be replaced{remain}{}",
                 report.would_overwrite.len(),
-                report.would_remain.len(),
                 if force { "" } else { " (needs --force)" }
             );
         }
     } else {
         println!(
-            "restored: {} -> {} ({} entries)",
+            "restored{}: {} -> {} ({} entries)",
+            partial
+                .as_ref()
+                .map_or(String::new(), |p| format!(" ({p})")),
             archive.display(),
             report.dest.display(),
             report.entries_written
@@ -883,6 +920,22 @@ fn print_restore_attention(report: &RestoreReport) {
         println!(
             "    look at each target first; run the command yourself if it is what you expect"
         );
+    }
+
+    if !report.pointers_not_restored.is_empty() {
+        println!(
+            "  {} worktree pointer file(s) {} written — they name paths on the machine the pack came from, and a partial restore wires nothing:",
+            report.pointers_not_restored.len(),
+            if report.dry_run {
+                "would not be"
+            } else {
+                "were not"
+            }
+        );
+        for p in &report.pointers_not_restored {
+            println!("    {p}");
+        }
+        println!("    restore the whole pack to have them rewritten for the new location");
     }
 
     if let Some(parent) = &report.missing_worktree_parent {

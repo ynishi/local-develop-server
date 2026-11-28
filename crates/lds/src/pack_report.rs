@@ -580,6 +580,12 @@ pub enum AttentionOutput {
         /// A command that would create the link.
         command: String,
     },
+    /// A worktree pointer file a partial restore was asked for and did not
+    /// write: it names paths on the machine the pack came from.
+    PointerNotRestored {
+        /// Path relative to the restored root.
+        path: String,
+    },
 }
 
 impl From<&Attention> for AttentionOutput {
@@ -641,6 +647,9 @@ impl From<&Attention> for AttentionOutput {
             Attention::TrailerUnreadable { detail } => Self::TrailerUnreadable {
                 detail: detail.clone(),
             },
+            Attention::PointerNotRestored { path } => {
+                Self::PointerNotRestored { path: path.clone() }
+            }
             // The item is still on the list, so `needs_attention` stays true and
             // the caller sees that something is there, even without a name.
             other => Self::Other {
@@ -765,6 +774,12 @@ pub struct RestoreOutput {
     pub secrets_not_carried: Vec<SkipOutput>,
     /// Hard links the archive carried and the restore did not create.
     pub hard_links_not_created: Vec<HardLinkOutput>,
+    /// The paths or globs this restore was limited to; empty means the whole
+    /// archive.
+    pub selection_patterns: Vec<String>,
+    /// Worktree pointer files the selection matched and a partial restore did
+    /// not write (they name paths on the machine the pack came from).
+    pub pointers_not_restored: Vec<String>,
     /// True when `attention` is not empty: the one flag to branch on.
     pub needs_attention: bool,
     /// What to look at, one item per thing.
@@ -797,6 +812,8 @@ impl From<&RestoreReport> for RestoreOutput {
                 .iter()
                 .map(Into::into)
                 .collect(),
+            selection_patterns: report.selection_patterns.clone(),
+            pointers_not_restored: report.pointers_not_restored.clone(),
             needs_attention: report.needs_attention(),
             attention: attention_output(&report.attention),
         }
@@ -1575,12 +1592,17 @@ mod tests {
             "hard_links_not_created",
             "needs_attention",
             "attention",
+            // Added by the partial restore; the keys above are unchanged.
+            "selection_patterns",
+            "pointers_not_restored",
         ]
         .iter()
         .map(|s| s.to_string())
         .collect();
         expected.sort();
         assert_eq!(keys(&json), expected);
+        assert_eq!(json["selection_patterns"], json!([]));
+        assert_eq!(json["pointers_not_restored"], json!([]));
 
         assert_eq!(json["dest"], report.dest.display().to_string());
         assert_eq!(json["missing_worktree_parent"], Value::Null);
@@ -1845,6 +1867,10 @@ mod tests {
                     command: p(),
                 },
                 "hard_link_not_created",
+            ),
+            (
+                Attention::PointerNotRestored { path: p() },
+                "pointer_not_restored",
             ),
         ];
         for (item, kind) in &items {
