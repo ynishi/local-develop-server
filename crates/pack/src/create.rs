@@ -8,13 +8,16 @@
 //! question entirely: whatever git had, the pack has.
 
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
+use sha2::{Digest, Sha256};
+
 use crate::error::PackError;
-use crate::manifest::{MANIFEST_NAME, Manifest, PACK_FORMAT_VERSION, Stats};
+use crate::manifest::{DigestAlgorithm, MANIFEST_NAME, Manifest, PACK_FORMAT_VERSION, Stats};
 use crate::rules::PackRules;
 use crate::scan::{self, Entry, EntryKind, Scan};
+use crate::trailer::{self, TRAILER_NAME, Trailer, TrailerEntry};
 
 /// Directory prefix under which payload entries are stored inside the archive.
 ///
@@ -192,23 +195,38 @@ fn discard(staging: tempfile::NamedTempFile) {
     }
 }
 
-/// Write the manifest and the payload into `file`, and flush it to disk.
+/// Write the manifest, the payload and the integrity trailer into `file`, and
+/// flush it to disk.
 fn write_archive(
     file: &File,
     compression_level: i32,
     manifest_toml: &str,
     scanned: &Scan,
 ) -> Result<(), PackError> {
-    let encoder = zstd::stream::Encoder::new(file, compression_level)?;
+    let mut encoder = zstd::stream::Encoder::new(file, compression_level)?;
+    // The frame's own content checksum. It costs four bytes, any standard zstd
+    // reader (including the one in v0.24.1) accepts it, and it lets the
+    // decompressor itself notice a flipped bit or a missing final block —
+    // independent of the hashes in the trailer.
+    encoder.include_checksum(true)?;
     let mut builder = tar::Builder::new(encoder);
     // Symlinks are stored as links. Following them would pull whole unrelated
     // trees into the archive along with whatever they happen to contain.
     builder.follow_symlinks(false);
 
     write_manifest_entry(&mut builder, manifest_toml)?;
+    let mut written = Written::default();
     for entry in &scanned.entries {
-        write_entry(&mut builder, entry)?;
+        write_entry(&mut builder, entry, &mut written)?;
     }
+    // Last, so its presence says the payload before it is all there. The
+    // manifest's hash is taken from the very text that was written above.
+    let trailer = Trailer {
+        manifest_sha256: trailer::sha256_hex(manifest_toml.as_bytes()),
+        entries: written.entries,
+        written: written.stats,
+    };
+    write_trailer_entry(&mut builder, &trailer.to_toml()?)?;
 
     let encoder = builder.into_inner()?;
     let mut file = encoder.finish()?;
@@ -232,6 +250,7 @@ fn build_manifest(root: &Path, scanned: &Scan, lds_version: &str) -> Manifest {
         source_root: root.to_string_lossy().into_owned(),
         project_name,
         lds_version: lds_version.to_string(),
+        digest: Some(DigestAlgorithm::Sha256),
         stats: Stats {
             file_count: scanned.file_count(),
             symlink_count: scanned.symlink_count(),
@@ -254,36 +273,110 @@ fn write_manifest_entry<W: Write>(
     builder: &mut tar::Builder<W>,
     manifest_toml: &str,
 ) -> Result<(), PackError> {
-    let bytes = manifest_toml.as_bytes();
+    write_text_entry(builder, MANIFEST_NAME, manifest_toml)
+}
+
+/// Write the integrity trailer as the archive's last entry.
+fn write_trailer_entry<W: Write>(
+    builder: &mut tar::Builder<W>,
+    trailer_toml: &str,
+) -> Result<(), PackError> {
+    write_text_entry(builder, TRAILER_NAME, trailer_toml)
+}
+
+/// Write a small generated text file as a regular entry named `name`.
+///
+/// The manifest and the trailer share one header style, so a reader treats them
+/// alike and neither looks like payload.
+fn write_text_entry<W: Write>(
+    builder: &mut tar::Builder<W>,
+    name: &str,
+    text: &str,
+) -> Result<(), PackError> {
+    let bytes = text.as_bytes();
     let mut header = tar::Header::new_gnu();
     header.set_size(bytes.len() as u64);
     header.set_mode(0o644);
     header.set_mtime(now_epoch_secs());
     header.set_entry_type(tar::EntryType::Regular);
     header.set_cksum();
-    builder.append_data(&mut header, MANIFEST_NAME, bytes)?;
+    builder.append_data(&mut header, name, bytes)?;
     Ok(())
 }
 
-/// Write one scanned entry into the archive under the payload prefix.
-fn write_entry<W: Write>(builder: &mut tar::Builder<W>, entry: &Entry) -> Result<(), PackError> {
+/// What has been written into the payload so far, for the trailer.
+#[derive(Default)]
+struct Written {
+    /// One record per payload entry, in write order.
+    entries: Vec<TrailerEntry>,
+    /// Counts of what actually went into the archive.
+    stats: Stats,
+}
+
+/// Write one scanned entry into the archive under the payload prefix, and
+/// record it in `written`.
+///
+/// Only an entry that was really written is recorded: a file that vanished
+/// before it could be opened is skipped here and is therefore absent from the
+/// trailer too, so the trailer describes the archive and not the scan.
+fn write_entry<W: Write>(
+    builder: &mut tar::Builder<W>,
+    entry: &Entry,
+    written: &mut Written,
+) -> Result<(), PackError> {
     let archive_path = format!("{PAYLOAD_PREFIX}/{}", entry.rel);
 
     match entry.kind {
         EntryKind::Dir => {
             builder.append_dir(&archive_path, &entry.abs)?;
+            written.entries.push(TrailerEntry::Dir {
+                path: entry.rel.clone(),
+            });
         }
         EntryKind::File => {
             // A file can vanish between the scan and the write (a build running
             // in parallel, an editor swapping a temp file). Skip it rather than
             // abandoning the whole pack.
-            match File::open(&entry.abs) {
-                Ok(mut f) => builder.append_file(&archive_path, &mut f)?,
+            let file = match File::open(&entry.abs) {
+                Ok(f) => f,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
                     tracing::warn!("file vanished during pack, skipping: {}", entry.rel);
+                    return Ok(());
                 }
                 Err(e) => return Err(PackError::Io(e)),
+            };
+            // `append_file` would take the size from here and then copy until
+            // the file ended, so a file that shrank or grew in between made the
+            // header and the body disagree and corrupted every entry after it.
+            // The size is fixed once, from the open file, and the reader below
+            // delivers exactly that many bytes whatever the file does next.
+            let meta = file.metadata()?;
+            let mut header = tar::Header::new_gnu();
+            // `Complete` is the mode `append_file` uses.
+            header.set_metadata(&meta);
+            let mut reader = ExactReader::new(file, meta.len());
+            builder.append_data(&mut header, &archive_path, &mut reader)?;
+
+            if reader.padded_bytes() > 0 {
+                tracing::warn!(
+                    "file shrank while it was being packed, {} byte(s) zero-filled: {}",
+                    reader.padded_bytes(),
+                    entry.rel
+                );
             }
+            if reader.truncated_bytes() > 0 {
+                tracing::warn!(
+                    "file grew while it was being packed, content past {} byte(s) left out: {}",
+                    meta.len(),
+                    entry.rel
+                );
+            }
+            written.stats.file_count += 1;
+            written.stats.total_bytes += meta.len();
+            written.entries.push(TrailerEntry::File {
+                path: entry.rel.clone(),
+                sha256: reader.sha256_hex(),
+            });
         }
         EntryKind::Symlink => {
             let target = std::fs::read_link(&entry.abs)?;
@@ -293,10 +386,130 @@ fn write_entry<W: Write>(builder: &mut tar::Builder<W>, entry: &Entry) -> Result
             header.set_mtime(now_epoch_secs());
             header.set_entry_type(tar::EntryType::Symlink);
             builder.append_link(&mut header, &archive_path, &target)?;
+            written.stats.symlink_count += 1;
+            written.entries.push(TrailerEntry::Symlink {
+                path: entry.rel.clone(),
+                target: target.to_string_lossy().into_owned(),
+            });
         }
     }
 
     Ok(())
+}
+
+/// A reader that yields exactly `size` bytes of its source, hashing what it
+/// yields.
+///
+/// A tar entry states its length in the header before the body is written, but
+/// a file on a live system keeps changing while it is read. This reader makes
+/// the body match the header whatever happens: a source that ends early is
+/// padded with zeroes up to `size`, and one that has more is cut off at `size`.
+/// Both are counted rather than hidden, because zero-filling is a lie about
+/// the file's content that a caller is entitled to hear about.
+///
+/// The hash covers the bytes *as delivered*, padding included, so it is the
+/// digest of what the archive holds — which is what verification can check.
+struct ExactReader<R> {
+    inner: R,
+    /// Bytes the header promised.
+    size: u64,
+    /// Bytes delivered so far, padding included.
+    delivered: u64,
+    hasher: Sha256,
+    /// The source ended before `size`; everything after is zeroes.
+    source_ended: bool,
+    padded: u64,
+    /// Whether the source has been probed for data past `size` yet.
+    probed: bool,
+    truncated: u64,
+}
+
+impl<R: Read> ExactReader<R> {
+    fn new(inner: R, size: u64) -> Self {
+        Self {
+            inner,
+            size,
+            delivered: 0,
+            hasher: Sha256::new(),
+            source_ended: false,
+            padded: 0,
+            probed: false,
+            truncated: 0,
+        }
+    }
+
+    /// Bytes of zero padding added because the source ended early.
+    fn padded_bytes(&self) -> u64 {
+        self.padded
+    }
+
+    /// Bytes left out because the source had more than `size`.
+    ///
+    /// This is a lower bound: once one extra byte is seen the rest is not read
+    /// (a growing log could be read forever), so it is `1` for any amount of
+    /// excess.
+    fn truncated_bytes(&self) -> u64 {
+        self.truncated
+    }
+
+    /// Lowercase hex SHA-256 of everything delivered. Meaningful once the
+    /// reader has been read to its end.
+    fn sha256_hex(&self) -> String {
+        trailer::hex_lower(&self.hasher.clone().finalize())
+    }
+
+    /// After `size` bytes, look for one more so growth is noticed.
+    fn probe_excess(&mut self) -> io::Result<()> {
+        if self.probed || self.source_ended {
+            return Ok(());
+        }
+        self.probed = true;
+        let mut one = [0u8; 1];
+        loop {
+            match self.inner.read(&mut one) {
+                Ok(n) => {
+                    self.truncated = n as u64;
+                    return Ok(());
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+impl<R: Read> Read for ExactReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.delivered >= self.size {
+            self.probe_excess()?;
+            return Ok(0);
+        }
+        let remaining = self.size - self.delivered;
+        let want = usize::try_from(remaining).map_or(buf.len(), |r| r.min(buf.len()));
+        let buf = &mut buf[..want];
+        if buf.is_empty() {
+            return Ok(0);
+        }
+
+        let n = if self.source_ended {
+            0
+        } else {
+            self.inner.read(buf)?
+        };
+        let n = if n == 0 {
+            // The file ended before the header's size. Pad rather than stop
+            // short: a short body is what corrupted archives before.
+            self.source_ended = true;
+            buf.fill(0);
+            self.padded += buf.len() as u64;
+            buf.len()
+        } else {
+            n
+        };
+        self.hasher.update(&buf[..n]);
+        self.delivered += n as u64;
+        Ok(n)
+    }
 }
 
 /// Seconds since the Unix epoch, saturating at 0 before it.
@@ -648,6 +861,117 @@ mod tests {
 
         let mode = |p: &Path| fs::metadata(p).expect("stat").permissions().mode() & 0o777;
         assert_eq!(mode(&out), mode(&plain));
+    }
+
+    fn read_all(reader: &mut impl Read) -> Vec<u8> {
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).expect("read");
+        out
+    }
+
+    /// A source shorter than the promised size is padded with zeroes, and the
+    /// padding is counted.
+    #[test]
+    fn test_exact_reader_pads_a_short_source() {
+        let mut reader = ExactReader::new(&b"abc"[..], 8);
+        let out = read_all(&mut reader);
+
+        assert_eq!(out, b"abc\0\0\0\0\0");
+        assert_eq!(reader.padded_bytes(), 5);
+        assert_eq!(reader.truncated_bytes(), 0);
+        assert_eq!(reader.sha256_hex(), trailer::sha256_hex(&out));
+    }
+
+    /// A source longer than the promised size is cut at it, and the excess is
+    /// flagged.
+    #[test]
+    fn test_exact_reader_cuts_a_long_source() {
+        let mut reader = ExactReader::new(&b"abcdefgh"[..], 3);
+        let out = read_all(&mut reader);
+
+        assert_eq!(out, b"abc");
+        assert_eq!(reader.padded_bytes(), 0);
+        assert!(reader.truncated_bytes() >= 1);
+        assert_eq!(reader.sha256_hex(), trailer::sha256_hex(b"abc"));
+    }
+
+    /// A source of exactly the promised size passes through untouched.
+    #[test]
+    fn test_exact_reader_passes_an_exact_source() {
+        let mut reader = ExactReader::new(&b"abcd"[..], 4);
+        let out = read_all(&mut reader);
+
+        assert_eq!(out, b"abcd");
+        assert_eq!(reader.padded_bytes(), 0);
+        assert_eq!(reader.truncated_bytes(), 0);
+        assert_eq!(reader.sha256_hex(), trailer::sha256_hex(b"abcd"));
+    }
+
+    /// An empty promise over a source that has grown yields nothing and flags it.
+    #[test]
+    fn test_exact_reader_zero_size_flags_growth() {
+        let mut reader = ExactReader::new(&b"xyz"[..], 0);
+        assert!(read_all(&mut reader).is_empty());
+        assert!(reader.truncated_bytes() >= 1);
+        assert_eq!(reader.sha256_hex(), trailer::sha256_hex(b""));
+    }
+
+    /// Reading in tiny pieces gives the same bytes and the same hash as one big
+    /// read, so the buffer size the caller picks cannot change the digest.
+    #[test]
+    fn test_exact_reader_is_buffer_size_independent() {
+        let data: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        let mut reader = ExactReader::new(&data[..], 1200);
+        let mut out = Vec::new();
+        let mut one = [0u8; 7];
+        loop {
+            let n = reader.read(&mut one).expect("read");
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&one[..n]);
+        }
+
+        assert_eq!(out.len(), 1200);
+        assert_eq!(&out[..1000], &data[..]);
+        assert!(out[1000..].iter().all(|b| *b == 0));
+        assert_eq!(reader.padded_bytes(), 200);
+        assert_eq!(reader.sha256_hex(), trailer::sha256_hex(&out));
+    }
+
+    /// The archive that `create` writes ends with the trailer, outside the
+    /// payload, and the manifest announces it.
+    #[test]
+    fn test_create_writes_trailer_last() {
+        let dir = TempDir::new().expect("tempdir");
+        let root = dir.path().join("proj");
+        fs::create_dir_all(&root).expect("mkdir");
+        touch(&root.join("src/main.rs"), "fn main() {}");
+        let out = dir.path().join("proj.pack");
+
+        let report = create(&CreateOptions::new(&root, &out, "0.25.0")).expect("create");
+        assert_eq!(report.manifest.digest, Some(DigestAlgorithm::Sha256));
+
+        let file = File::open(&out).expect("open");
+        let decoder = zstd::stream::Decoder::new(file).expect("decoder");
+        let mut tar = tar::Archive::new(decoder);
+        let names: Vec<String> = tar
+            .entries()
+            .expect("entries")
+            .map(|e| {
+                e.expect("entry")
+                    .path()
+                    .expect("path")
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(names.first().map(String::as_str), Some(MANIFEST_NAME));
+        assert_eq!(names.last().map(String::as_str), Some(TRAILER_NAME));
+        assert_eq!(
+            names.iter().filter(|n| n.as_str() == TRAILER_NAME).count(),
+            1
+        );
     }
 
     /// Packing a path that is not a directory is an error.

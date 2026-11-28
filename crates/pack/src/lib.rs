@@ -35,6 +35,19 @@
 //! distinguishable, and `kept_over_secret` names any file a `keep` glob carried
 //! past the secret list.
 //!
+//! # Integrity
+//!
+//! An archive can vouch for itself. Every archive ends with a trailer entry
+//! (`pack.trailer.toml`) recording the SHA-256 of every payload file, the kind
+//! of every other entry, and the hash of the manifest; the zstd stream carries
+//! its own frame checksum besides. [`verify_archive`] reads the whole archive
+//! and checks it against that record, needing nothing but the archive.
+//!
+//! [`inspect`] reads only the manifest at the head and says nothing about
+//! whether the rest of the archive is intact. An archive written before
+//! trailers existed has nothing to check against: verifying it reports
+//! [`VerifyOutcome::Unverifiable`], which is neither a pass nor a failure.
+//!
 //! # Example
 //!
 //! ```no_run
@@ -54,17 +67,22 @@ mod contained;
 pub mod create;
 pub mod error;
 pub mod inspect;
+pub mod integrity;
 pub mod manifest;
 pub mod restore;
 pub mod rules;
 pub mod scan;
+pub(crate) mod trailer;
 
 pub use create::{CreateOptions, CreateReport, DEFAULT_COMPRESSION_LEVEL, create};
 pub use error::PackError;
 pub use inspect::{inspect, list_payload_paths, verify};
+pub use integrity::{
+    IntegrityProblem, UnverifiableReason, VerifyOutcome, VerifyReport, verify_archive,
+};
 pub use manifest::{
-    CacheRecord, KeptOverSecret, MANIFEST_NAME, Manifest, PACK_FORMAT_VERSION, SkipRecord, Stats,
-    SymlinkRecord, WorktreeOrigin, WorktreeRecord,
+    CacheRecord, DigestAlgorithm, KeptOverSecret, MANIFEST_NAME, Manifest, PACK_FORMAT_VERSION,
+    SkipRecord, Stats, SymlinkRecord, WorktreeOrigin, WorktreeRecord,
 };
 pub use restore::{HardLinkRecord, RestoreOptions, RestoreReport, WorktreeConflict, restore};
 pub use rules::{DEFAULT_CACHE_DIRS, DEFAULT_KEEP, DEFAULT_SECRET_GLOBS, PackRules, RuleOverrides};

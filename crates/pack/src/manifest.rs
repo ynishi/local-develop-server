@@ -28,6 +28,13 @@ pub const MANIFEST_NAME: &str = "pack.toml";
 /// of failing on a missing key. Version 1 archives are still readable here —
 /// their `[claude]` section is ignored, since nothing on it has a counterpart
 /// in this shape.
+///
+/// The integrity trailer and [`Manifest::digest`] did **not** bump it. Both are
+/// additive in a way a v0.24.1 reader already tolerates: its restore and
+/// inspect skip every tar entry outside `payload/`, so the trailer entry is
+/// invisible to it, and `Manifest` has no `deny_unknown_fields`, so the new
+/// key is ignored. Bumping the version would have made those readers refuse
+/// archives they can read perfectly well, for no gain.
 pub const PACK_FORMAT_VERSION: u32 = 2;
 
 /// Top-level manifest written to `pack.toml`.
@@ -47,7 +54,20 @@ pub struct Manifest {
     pub project_name: String,
     /// Version of the `lds` binary that produced the pack.
     pub lds_version: String,
-    /// Aggregate counts for the payload.
+    /// Which digest the archive's integrity trailer uses, if it has one.
+    ///
+    /// The manifest is written before the payload is read, so it cannot hold
+    /// the hashes itself; it announces that a trailer follows the payload and
+    /// says how to read it. An archive that names a digest and has no trailer
+    /// is therefore known to be cut short, which is something a manifest alone
+    /// could never reveal. Absent in archives written before trailers existed,
+    /// which read back as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<DigestAlgorithm>,
+    /// Aggregate counts for the payload, as the scan planned them.
+    ///
+    /// What was actually written is recorded in the trailer, because a file can
+    /// vanish between the scan and the write.
     pub stats: Stats,
     /// `no_link_report` globs that actually suppressed at least one link here.
     ///
@@ -96,6 +116,24 @@ pub struct Manifest {
     /// this field existed, which read back as `None`.
     #[serde(default)]
     pub worktree_of: Option<WorktreeOrigin>,
+}
+
+/// The digest an archive's integrity trailer was computed with.
+///
+/// The set is open on the reading side: a later lds may write a different
+/// digest, and an older one meeting it must say "I cannot check this" rather
+/// than fail to parse the manifest — which would make `inspect` and `restore`
+/// refuse an archive they can handle. [`Self::Unknown`] catches every name this
+/// build does not recognize.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DigestAlgorithm {
+    /// SHA-256, hex-encoded in lowercase — the output `sha256sum` prints, so a
+    /// file can also be checked by hand.
+    Sha256,
+    /// A digest this build does not know.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Aggregate payload counts, filled in as the archive is written.
@@ -255,6 +293,7 @@ mod tests {
             source_root: "/tmp/proj".to_string(),
             project_name: "proj".to_string(),
             lds_version: "0.13.3".to_string(),
+            digest: Some(DigestAlgorithm::Sha256),
             stats: Stats {
                 file_count: 3,
                 symlink_count: 1,
@@ -319,6 +358,48 @@ mod tests {
         assert_eq!(parsed.skipped_secret.len(), 1);
         assert_eq!(parsed.symlinks[0].target, "/elsewhere");
         assert_eq!(parsed.worktrees[0].name, "wt");
+        assert_eq!(parsed.digest, Some(DigestAlgorithm::Sha256));
+        assert!(
+            text.contains("digest = \"sha256\""),
+            "the digest is written as a lowercase name"
+        );
+    }
+
+    const MINIMAL: &str = r#"
+format_version = 2
+created_at = "2026-08-10T00:00:00Z"
+source_root = "/tmp/proj"
+project_name = "proj"
+lds_version = "0.24.1"
+"#;
+
+    const MINIMAL_STATS: &str = r#"
+[stats]
+file_count = 0
+symlink_count = 0
+total_bytes = 0
+"#;
+
+    /// A manifest written before digests existed has none, and writes none back.
+    #[test]
+    fn test_manifest_without_digest_parses_as_none() {
+        let parsed = Manifest::from_toml(&format!("{MINIMAL}{MINIMAL_STATS}"))
+            .expect("a manifest without a digest should parse");
+        assert_eq!(parsed.digest, None);
+        let text = parsed.to_toml().expect("serialize");
+        assert!(
+            !text.contains("digest"),
+            "an absent digest must not appear in the output: {text}"
+        );
+    }
+
+    /// A digest name from a later lds parses, as `Unknown`, instead of making
+    /// the whole manifest unreadable.
+    #[test]
+    fn test_manifest_with_unrecognized_digest_parses_as_unknown() {
+        let parsed = Manifest::from_toml(&format!("digest = \"blake3\"\n{MINIMAL}{MINIMAL_STATS}"))
+            .expect("an unrecognized digest should still parse");
+        assert_eq!(parsed.digest, Some(DigestAlgorithm::Unknown));
     }
 
     /// Optional list sections may be absent entirely; they default to empty.

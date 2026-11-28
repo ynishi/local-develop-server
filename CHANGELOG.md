@@ -6,6 +6,17 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- `lds pack verify <archive>` and the `pack_verify` MCP tool check an archive
+  against its own digests, from the archive alone. Every archive now ends with
+  a trailer (`pack.trailer.toml`, outside `payload/`) recording the SHA-256 of
+  each packed file, the kind of every other entry and the hash of the manifest,
+  and the zstd stream carries a frame checksum; verify reads the whole archive
+  and reports truncation, corruption and content mismatch. An archive written
+  before digests existed reports `unverifiable`, neither a pass nor a failure.
+  `pack inspect` reads only the manifest and now says it does not check
+  integrity. `PACK_FORMAT_VERSION` stays 2: older readers skip the trailer and
+  ignore the new manifest `digest` key (#4)
+
 ### Changed
 
 ### Deprecated
@@ -19,6 +30,12 @@ All notable changes to this project will be documented in this file.
   archive at the output path, whose intact manifest made `inspect` report it
   as fine, and truncated any archive already there; now the output path holds
   either the previous archive or the complete new one (#4).
+- `pack create` no longer corrupts the archive when a file shrinks or grows
+  while it is being read. The tar header took the file's size at open time and
+  the body was copied until the file ended, so a file that changed in between
+  left the two disagreeing and every following entry unreadable; the body is
+  now exactly the size in the header — zero-filled if the file got shorter, cut
+  if it got longer (#4).
 
 ### Security
 

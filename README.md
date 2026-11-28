@@ -90,7 +90,8 @@ MCP request-response — poll `gh_run_view` instead). Invoke those from a shell.
 |---|---|
 | `pack_create` | Pack a whole project (`.git` + untracked local state) into one archive. `root` defaults to the session root; `dry_run` classifies without writing |
 | `pack_restore` | Restore a pack, rewriting worktree gitdir wiring for the new location — including worktrees beside the project, wired up once both packs are restored side by side. `dry_run` predicts without writing |
-| `pack_inspect` | Read a pack's manifest without unpacking; `files` also lists every packed path |
+| `pack_inspect` | Read a pack's manifest without unpacking; `files` also lists every packed path. Does not establish integrity — use `pack_verify` |
+| `pack_verify` | Check a pack against the digests it carries, from the archive alone. `verified`, `failed` (with every problem found) or `unverifiable` (an archive written before digests existed) |
 
 ### Publicity
 
@@ -111,7 +112,8 @@ unreferenced objects) would not make the trip.
 lds pack create                        # -> <project>-<timestamp>.pack, here
 lds pack create --root ~/proj -o p.pack
 lds pack create --dry-run              # classify only; write nothing
-lds pack inspect p.pack                # manifest only; no decompression
+lds pack inspect p.pack                # manifest only; does not check integrity
+lds pack verify p.pack                 # read it all; check it against its own digests
 lds pack restore p.pack --into ~/dest
 lds pack restore p.pack --into ~/proj --dry-run # predict the restore
 lds pack restore p.pack --into ~/proj --force   # restore over a working copy
@@ -120,6 +122,18 @@ lds pack restore p.pack --into ~/proj --force   # restore over a working copy
 `create` writes the archive beside the output path and renames it into place
 when it is complete, so a failed run leaves nothing there — and an archive
 already at that path stays as it was.
+
+`verify` reads the whole archive and checks it against the digests it carries:
+every archive ends with a trailer recording the SHA-256 of each packed file, the
+kind of every other entry and the hash of the manifest, and the compressed
+stream has its own checksum. It needs only the archive — not the source
+directory, not an extraction — and exits 1, naming each problem, when it finds
+truncation, corruption or a content mismatch. `inspect` reads only the manifest
+at the head of the archive, so it does **not** establish integrity: a truncated
+archive whose first entry survived inspects as fine. An archive written before
+digests existed has nothing to check against; `verify` reports it as
+`unverifiable`, which is neither a pass nor a failure (exit 0), and such an
+archive still inspects and restores as before.
 
 `create --dry-run` reports what would travel; `restore --dry-run` reports what
 would happen at the destination — which files get replaced, which survive, which

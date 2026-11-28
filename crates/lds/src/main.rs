@@ -1,4 +1,5 @@
 mod cli;
+mod pack_report;
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -17,7 +18,7 @@ use lds_sandbox::fs::SandboxFs;
 use lds_sandbox::python::SandboxPython;
 use rmcp::RoleServer;
 use rmcp::handler::server::tool::ToolCallContext;
-use rmcp::handler::server::wrapper::Parameters;
+use rmcp::handler::server::wrapper::{Json, Parameters};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock,
     ListResourceTemplatesResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
@@ -813,6 +814,12 @@ struct PackInspectReq {
     /// Also list every packed path (reads the whole archive).
     #[serde(default)]
     files: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct PackVerifyReq {
+    /// Archive to verify.
+    archive: String,
 }
 
 /// Build pack classification rules from `[pack]` in `config.toml`.
@@ -2573,7 +2580,10 @@ behind (secrets, caches) plus what needs attention on restore (symlinks, worktre
 `worktree_of` is set when the pack is itself a worktree checkout, and names the repository whose \
 pack has to be restored beside it. `no_link_report_applied` names the rules that kept some of the \
 project's links out of `symlinks`, and `kept_over_secret` any file a `keep` glob carried past the \
-secret rules. Set `files` to also list every packed path, which does read the whole archive."
+secret rules. Set `files` to also list every packed path, which does read the whole archive. \
+This reads only the manifest at the head of the archive and does NOT establish integrity: a \
+truncated or corrupted archive whose first entry survives inspects as fine. Use `pack_verify` to \
+check that the archive is intact."
     )]
     async fn pack_inspect(
         &self,
@@ -2615,6 +2625,35 @@ secret rules. Set `files` to also list every packed path, which does read the wh
             out["files"] = serde_json::json!(files);
         }
         json_result(&out)
+    }
+
+    #[tool(
+        description = "Check that a pack is intact, using only the archive — not the source directory, \
+not an extraction. Reads the whole archive (a full decompression, unlike `pack_inspect`), hashes \
+every packed file and compares it with the SHA-256 the archive recorded when it was written, and \
+checks the recorded layout (every entry present, none extra, symlink targets unchanged, the manifest \
+unaltered). Detects truncation, corruption and content mismatch. `status` is `verified`, `failed` \
+(`problems` lists everything found, each with a `kind`), or `unverifiable`: an archive written before \
+digests existed records nothing to check against, which is neither a pass nor a failure — it says \
+nothing about whether the archive is intact. A damaged archive is a successful call reporting \
+`failed`, not a tool error; a file that is not a pack at all is an error. Fields: see the output \
+schema."
+    )]
+    async fn pack_verify(
+        &self,
+        Parameters(req): Parameters<PackVerifyReq>,
+    ) -> Result<Json<pack_report::VerifyOutput>, McpError> {
+        let archive = PathBuf::from(&req.archive);
+
+        let report = spawn_blocking(move || lds_pack::verify_archive(&archive))
+            .await
+            .map_err(|e| McpError::internal_error(format!("pack task failed: {e}"), None))?
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+
+        Ok(Json(pack_report::VerifyOutput::from_report(
+            &req.archive,
+            &report,
+        )))
     }
 }
 
@@ -3131,7 +3170,7 @@ mcp_export_list                    # confirm the new tool surface
 
 const PACK_DOC: &str = r#"# lds pack
 
-`pack_create` / `pack_restore` / `pack_inspect` move a project **as it exists
+`pack_create` / `pack_restore` / `pack_inspect` / `pack_verify` move a project **as it exists
 on this machine** — not as it exists in the remote. The distinction is the
 whole point: a clone gets you the tracked history, a pack gets you the working
 copy you were actually in the middle of.
@@ -3278,6 +3317,32 @@ if it is what you expect.
 | `hard_links_not_created` | restore | links the archive named and restore did not create; each carries the `ln` command that would, once you have looked at the target |
 
 `needs_attention` is true when any of the above needs follow-up.
+
+## Integrity
+
+An archive can prove its own integrity. `pack_create` ends every archive with a
+trailer recording the SHA-256 of each packed file, the kind of every other
+entry, and the hash of the manifest, and writes the zstd stream with a frame
+checksum. `pack_verify` reads the whole archive and checks it against that
+record — it needs only the archive, not the source directory and not an
+extraction.
+
+- **`pack_inspect` does not establish integrity.** It reads only the manifest at
+  the head of the archive, so a truncated or corrupted archive whose first entry
+  survived inspects as fine. Use `pack_verify` before trusting a copy.
+- `status: verified` — every entry matched. `status: failed` — `problems` lists
+  everything found (truncation, corruption, a file whose content differs from
+  its digest, entries missing or added); a damaged archive is a successful call
+  reporting `failed`, not a tool error.
+- `status: unverifiable` — the archive records nothing to check it against: it
+  was written before digests existed (`reason: no_digest`), or with a digest this
+  lds does not know (`reason: unknown_digest`). That is **neither a pass nor a
+  failure**: nothing is known to be wrong, and nothing can be shown to be right.
+  Such an archive still inspects and restores as before.
+
+The trailer is a tar entry named `pack.trailer.toml`, outside `payload/`, so
+older lds builds that skip everything outside the payload read new archives
+unchanged.
 
 ## See also
 

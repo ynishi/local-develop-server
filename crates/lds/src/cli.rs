@@ -2,7 +2,8 @@
 //!
 //! Entry point: `run()` — called from `main()` when CLI arguments are present.
 //! Provides `recipe-dir add|list|remove` to manage `~/.config/lds/config.toml`,
-//! and `pack create|restore|inspect` to move a whole project between machines.
+//! and `pack create|restore|inspect|verify` to move a whole project between
+//! machines and check the archive that carried it.
 
 use std::path::{Path, PathBuf};
 
@@ -71,12 +72,23 @@ pub enum PackAction {
         dry_run: bool,
     },
     /// Show what a pack contains without unpacking it.
+    ///
+    /// Reads only the manifest; it does not check the archive is intact.
     Inspect {
         /// Archive to inspect.
         archive: String,
         /// Also list every packed path (reads the whole archive).
         #[arg(long)]
         files: bool,
+    },
+    /// Check a pack against the digests it carries.
+    ///
+    /// Reads the whole archive and needs nothing else. Exits 1 when the archive
+    /// is damaged or inconsistent; an archive written before digests existed
+    /// reports that there is nothing to check and exits 0.
+    Verify {
+        /// Archive to verify.
+        archive: String,
     },
 }
 
@@ -177,7 +189,7 @@ fn cmd_list() -> Result<()> {
 // pack
 // ---------------------------------------------------------------------------
 
-/// Handle `pack create|restore|inspect`.
+/// Handle `pack create|restore|inspect|verify`.
 fn handle_pack(action: PackAction) -> Result<()> {
     match action {
         PackAction::Create {
@@ -193,6 +205,7 @@ fn handle_pack(action: PackAction) -> Result<()> {
             dry_run,
         } => cmd_pack_restore(&archive, into, force, dry_run),
         PackAction::Inspect { archive, files } => cmd_pack_inspect(&archive, files),
+        PackAction::Verify { archive } => cmd_pack_verify(&archive),
     }
 }
 
@@ -355,6 +368,9 @@ fn cmd_pack_inspect(archive: &str, files: bool) -> Result<()> {
         m.stats.symlink_count,
         human_bytes(m.stats.total_bytes)
     );
+    // Said out loud because the rest of this output reads like a clean bill of
+    // health, and it is only the head of the archive.
+    println!("  integrity   not checked — run `lds pack verify`");
 
     print_manifest_notes(&m);
 
@@ -365,6 +381,48 @@ fn cmd_pack_inspect(archive: &str, files: bool) -> Result<()> {
         }
     }
 
+    Ok(())
+}
+
+/// `pack verify`: read the whole archive and check it against its own digests.
+///
+/// The verdict is printed before the exit status is decided, so a failing run
+/// still says what failed. A damaged archive is exit 1, like every other
+/// failure here; an archive with nothing to check against is exit 0, because
+/// nothing is known to be wrong with it.
+fn cmd_pack_verify(archive: &str) -> Result<()> {
+    use lds_pack::{UnverifiableReason, VerifyOutcome};
+
+    let archive = resolve_arg_path(archive)?;
+    let report = lds_pack::verify_archive(&archive)
+        .with_context(|| format!("failed to verify {}", archive.display()))?;
+
+    println!("archive: {}", archive.display());
+    match &report.outcome {
+        VerifyOutcome::Verified { entries } => {
+            println!("verified: {entries} entries match the archive's own digests");
+        }
+        VerifyOutcome::Unverifiable(UnverifiableReason::NoDigest) => {
+            println!(
+                "unverifiable: this archive records no digests (written before archives carried them), nothing to check it against"
+            );
+        }
+        VerifyOutcome::Unverifiable(UnverifiableReason::UnknownDigest) => {
+            println!(
+                "unverifiable: this archive records digests in a format this lds does not know, nothing to check it against"
+            );
+        }
+        VerifyOutcome::Failed(problems) => {
+            println!("FAILED:");
+            for problem in problems {
+                println!("  {problem}");
+            }
+        }
+    }
+
+    if report.is_failure() {
+        anyhow::bail!("{} failed verification", archive.display());
+    }
     Ok(())
 }
 

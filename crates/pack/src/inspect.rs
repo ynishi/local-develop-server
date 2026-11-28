@@ -3,9 +3,15 @@
 //! `pack.toml` is written as the archive's first entry, so answering "what is
 //! in this pack, and what did it leave behind?" costs one small read rather
 //! than a full decompression.
+//!
+//! That economy is also the limit of what [`inspect`] knows: it reads the head
+//! of the archive and nothing else, so it **does not establish integrity**. A
+//! truncated or corrupted archive whose first entry survives inspects as fine.
+//! To check an archive use [`crate::integrity::verify_archive`], which reads all
+//! of it.
 
 use std::fs::File;
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::Path;
 
 use crate::create::PAYLOAD_PREFIX;
@@ -27,6 +33,10 @@ use crate::manifest::{MANIFEST_NAME, Manifest, PACK_FORMAT_VERSION};
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Read the manifest from a pack.
+///
+/// This reads only the manifest — the archive's first entry — and says nothing
+/// about whether the rest of the archive is intact; use
+/// [`crate::integrity::verify_archive`] for that.
 ///
 /// # Arguments
 ///
@@ -52,7 +62,37 @@ pub fn inspect(archive: &Path) -> Result<Manifest, PackError> {
     // Only the first entry is examined: the manifest is written first, so
     // anything else there means this is not one of our archives and scanning
     // the rest of the payload would tell us nothing.
-    if let Some(first) = tar.entries()?.next() {
+    Ok(read_head(tar.entries()?.next())?.manifest)
+}
+
+/// The archive's first entry, read as the manifest.
+pub(crate) struct Head {
+    /// The parsed manifest.
+    pub(crate) manifest: Manifest,
+    /// The manifest text exactly as the archive carried it, which is what the
+    /// trailer's `manifest_sha256` was computed over.
+    pub(crate) text: String,
+}
+
+/// Read the manifest out of an archive's first tar entry.
+///
+/// `inspect` and the integrity check both start the same way — the manifest is
+/// the first entry, bounded in size, and anything else there means this is not
+/// one of our archives — so the rule lives here once. The caller passes
+/// whatever its entry iterator produced first, so verification can carry on
+/// down the same iterator afterwards.
+///
+/// # Errors
+///
+/// - [`PackError::Io`] if the first entry cannot be read.
+/// - [`PackError::MissingManifest`] if there is no first entry or it is not
+///   `pack.toml`.
+/// - [`PackError::ManifestTooLarge`] / [`PackError::ManifestParse`] as for
+///   [`inspect`].
+pub(crate) fn read_head<R: Read>(
+    first: Option<io::Result<tar::Entry<'_, R>>>,
+) -> Result<Head, PackError> {
+    if let Some(first) = first {
         let mut entry = first?;
         let path = entry.path()?.to_path_buf();
         if path.as_os_str() == MANIFEST_NAME {
@@ -68,14 +108,34 @@ pub fn inspect(archive: &Path) -> Result<Manifest, PackError> {
                     limit: MAX_MANIFEST_BYTES,
                 });
             }
-            return Ok(Manifest::from_toml(&text)?);
+            let manifest = Manifest::from_toml(&text)?;
+            return Ok(Head { manifest, text });
         }
     }
 
     Err(PackError::MissingManifest)
 }
 
+/// Refuse a manifest written by a newer pack format than this build reads.
+///
+/// # Errors
+///
+/// [`PackError::UnsupportedFormat`] when `manifest.format_version` is newer
+/// than [`PACK_FORMAT_VERSION`].
+pub(crate) fn ensure_supported(manifest: &Manifest) -> Result<(), PackError> {
+    if manifest.format_version > PACK_FORMAT_VERSION {
+        return Err(PackError::UnsupportedFormat {
+            found: manifest.format_version,
+            supported: PACK_FORMAT_VERSION,
+        });
+    }
+    Ok(())
+}
+
 /// Verify that a pack can be read by this build.
+///
+/// This checks the format version only. It does not check that the archive is
+/// complete or uncorrupted — see [`crate::integrity::verify_archive`] for that.
 ///
 /// # Errors
 ///
@@ -84,12 +144,7 @@ pub fn inspect(archive: &Path) -> Result<Manifest, PackError> {
 /// - Any error from [`inspect`].
 pub fn verify(archive: &Path) -> Result<Manifest, PackError> {
     let manifest = inspect(archive)?;
-    if manifest.format_version > PACK_FORMAT_VERSION {
-        return Err(PackError::UnsupportedFormat {
-            found: manifest.format_version,
-            supported: PACK_FORMAT_VERSION,
-        });
-    }
+    ensure_supported(&manifest)?;
     Ok(manifest)
 }
 
