@@ -122,7 +122,11 @@ lds pack restore p.pack --into "$HOME/dest" src/main.rs 'docs/**/*.md'   # only 
 
 `create` writes the archive beside the output path and renames it into place
 when it is complete, so a failed run leaves nothing there — and an archive
-already at that path stays as it was.
+already at that path stays as it was. A symlinked output path is written
+through: the link stays and the file it points at is replaced (or created, if
+the link points at nothing yet), keeping that file's mode. A `.partial` staging
+file left by an interrupted run is not packed by a later run; it is listed
+under skipped noise.
 
 `verify` reads the whole archive and checks it against the digests it carries:
 every archive ends with a trailer recording the SHA-256 of each packed file, the

@@ -221,7 +221,10 @@ pub(crate) fn create_from_scan(
     // to it, so what is read can only be something under the root.
     let root_dir = RootDir::open(root)?;
 
-    let out_dir = match opts.out.parent() {
+    // Where the archive really goes: `out` itself, or what a symlink there
+    // points at, so the link stays and its target is the file replaced.
+    let target = resolve_output(&opts.out)?;
+    let out_dir = match target.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
         _ => PathBuf::from("."),
     };
@@ -235,7 +238,24 @@ pub(crate) fn create_from_scan(
     // truncated before the first new byte was written. Rename within one
     // directory is atomic, so the output path holds either the old archive or
     // the complete new one, never something in between.
-    let staging = staging_file(&out_dir, &opts.out)?;
+    let staging = staging_file(&out_dir, &target)?;
+    // Writing in place kept the mode of an archive that was already there;
+    // the replacement keeps it too. Only "nothing there" means there is no mode
+    // to keep; any other failure to look is an error, not a silent default.
+    let existing = match std::fs::metadata(&target) {
+        Ok(meta) => Some(meta),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => {
+            discard(staging);
+            return Err(e.into());
+        }
+    };
+    if let Some(meta) = existing.filter(std::fs::Metadata::is_file)
+        && let Err(e) = staging.as_file().set_permissions(meta.permissions())
+    {
+        discard(staging);
+        return Err(e.into());
+    }
     let summary = match write_archive(
         staging.as_file(),
         opts.compression_level,
@@ -259,7 +279,7 @@ pub(crate) fn create_from_scan(
     // On failure the error hands the staging file back, and dropping it there
     // removes it; nothing has reached the output path.
     staging
-        .persist(&opts.out)
+        .persist(&target)
         .map_err(|e| PackError::Io(e.error))?;
 
     Ok(CreateReport::new(
@@ -271,19 +291,116 @@ pub(crate) fn create_from_scan(
     ))
 }
 
+/// The path the archive is finally written to.
+///
+/// `out` itself, unless it is a symlink: `File::create` used to write through
+/// one, so the link is resolved and the file it names is replaced, the link
+/// staying as it is. A symlink whose target does not exist is followed by hand,
+/// as `File::create` did, so the target is created; the target's directory must
+/// already exist, and more than 40 hops is an error, as the OS gives (`ELOOP`).
+fn resolve_output(out: &Path) -> Result<PathBuf, PackError> {
+    const MAX_HOPS: usize = 40;
+    match std::fs::symlink_metadata(out) {
+        Ok(meta) if meta.file_type().is_symlink() => match std::fs::canonicalize(out) {
+            Ok(resolved) => Ok(resolved),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let mut current = out.to_path_buf();
+                for _ in 0..MAX_HOPS {
+                    let t = std::fs::read_link(&current)?;
+                    let next = if t.is_absolute() {
+                        t
+                    } else {
+                        current.parent().unwrap_or(Path::new("")).join(t)
+                    };
+                    // Nothing at `next` is the end of the chain; any other
+                    // failure to look is an error rather than "not a link".
+                    let is_link = match std::fs::symlink_metadata(&next) {
+                        Ok(m) => m.file_type().is_symlink(),
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+                        Err(e) => return Err(e.into()),
+                    };
+                    if is_link {
+                        current = next;
+                        continue;
+                    }
+                    let parent = next.parent().filter(|p| !p.as_os_str().is_empty());
+                    if let Some(parent) = parent
+                        && !parent.is_dir()
+                    {
+                        return Err(PackError::Io(io::Error::new(
+                            io::ErrorKind::NotFound,
+                            format!(
+                                "output path {} is a symlink into {}, which does not exist",
+                                out.display(),
+                                parent.display()
+                            ),
+                        )));
+                    }
+                    return Ok(next);
+                }
+                Err(PackError::Io(io::Error::other(format!(
+                    "too many levels of symbolic links following output path {}",
+                    out.display()
+                ))))
+            }
+            Err(e) => Err(e.into()),
+        },
+        // Not a symlink, or nothing there yet: the output path itself. Any
+        // other failure to look at it is an error, not "not a link".
+        Ok(_) => Ok(out.to_path_buf()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(out.to_path_buf()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Whether `name` has the shape of a file [`staging_file`] makes for an output
+/// named `*.pack`: `.{out-name}.XXXXXX.partial` — hidden, the output name
+/// ending in `.pack`, then exactly [`STAGING_RAND_LEN`] random alphanumerics.
+///
+/// The scan uses this to leave a staging file that a killed run left behind out
+/// of the next pack. The random part is what keeps a user's own file with a
+/// similar name (`.release.pack.notes.partial`) from being mistaken for one.
+/// [`staging_file`] builds its names from the same parts, and a test keeps the
+/// two agreeing.
+pub(crate) fn is_staging_name(name: &str) -> bool {
+    let Some(stem) = name
+        .strip_prefix(STAGING_PREFIX_MARK)
+        .and_then(|n| n.strip_suffix(STAGING_SUFFIX))
+    else {
+        return false;
+    };
+    let Some((out_name, random)) = stem.rsplit_once('.') else {
+        return false;
+    };
+    out_name.ends_with(".pack")
+        && random.len() == STAGING_RAND_LEN
+        && random.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// What a staging file's name starts with.
+const STAGING_PREFIX_MARK: &str = ".";
+/// What a staging file's name ends with.
+const STAGING_SUFFIX: &str = ".partial";
+/// How many random characters a staging file's name carries.
+const STAGING_RAND_LEN: usize = 6;
+
 /// Open the file the archive is written to before it is renamed into place.
 ///
 /// It sits in the destination's own directory, because only a rename within
 /// one filesystem is atomic. The name is hidden and ends in `.partial`, so a
-/// file left behind by a killed process is recognizable for what it is.
+/// file left behind by a killed process is recognizable for what it is; for an
+/// output named `*.pack` the name satisfies [`is_staging_name`].
 fn staging_file(dir: &Path, out: &Path) -> Result<tempfile::NamedTempFile, PackError> {
     let name = out
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "pack".to_string());
-    let prefix = format!(".{name}.");
+    let prefix = format!("{STAGING_PREFIX_MARK}{name}.");
     let mut builder = tempfile::Builder::new();
-    builder.prefix(&prefix).suffix(".partial");
+    builder
+        .prefix(&prefix)
+        .suffix(STAGING_SUFFIX)
+        .rand_bytes(STAGING_RAND_LEN);
     // A temporary file is owner-only by default. The archive used to be made
     // with `File::create`, which leaves the mode to the umask; asking for the
     // same 0o666 keeps it that way, since the umask still applies.
@@ -1922,6 +2039,113 @@ mod tests {
 
         let mode = |p: &Path| fs::metadata(p).expect("stat").permissions().mode() & 0o777;
         assert_eq!(mode(&out), mode(&plain));
+    }
+
+    /// The staging file's name is one the scan recognizes, and ordinary names
+    /// are not.
+    #[test]
+    fn test_staging_file_name_is_a_staging_name() {
+        let dir = TempDir::new().expect("tempdir");
+        let staging = staging_file(dir.path(), Path::new("proj.pack")).expect("staging");
+        let name = staging
+            .path()
+            .file_name()
+            .expect("name")
+            .to_string_lossy()
+            .into_owned();
+        assert!(is_staging_name(&name), "{name}");
+        assert!(!is_staging_name(".notes.partial"));
+        assert!(!is_staging_name("x.pack.partial"));
+        assert!(!is_staging_name(".proj.pack.ab12Cd"));
+        assert!(is_staging_name(".proj.pack.ab12Cd.partial"));
+        // A user's own file of a similar shape is not a staging file: the part
+        // before `.partial` is not the random name tempfile makes.
+        assert!(!is_staging_name(".release.pack.notes.partial"));
+        assert!(!is_staging_name(".proj.pack.ab12C.partial"));
+        assert!(!is_staging_name(".proj.pack.ab-2Cd.partial"));
+        assert!(!is_staging_name(".proj.tar.ab12Cd.partial"));
+    }
+
+    /// An output that is a symlink is written through: the link stays and the
+    /// file it names is the new archive.
+    #[cfg(unix)]
+    #[test]
+    fn test_create_writes_through_a_symlinked_output() {
+        let dir = TempDir::new().expect("tempdir");
+        let root = dir.path().join("proj");
+        fs::create_dir_all(&root).expect("mkdir");
+        touch(&root.join("a.txt"), "a");
+        fs::create_dir_all(dir.path().join("elsewhere")).expect("mkdir");
+        let real = dir.path().join("elsewhere/real.pack");
+        fs::write(&real, b"old").expect("write");
+        let out = dir.path().join("proj.pack");
+        std::os::unix::fs::symlink(&real, &out).expect("symlink");
+
+        let report = create(&CreateOptions::new(&root, &out, "0.13.3")).expect("create");
+
+        assert_eq!(report.out_path, out);
+        assert!(
+            fs::symlink_metadata(&out)
+                .expect("stat")
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            inspect::inspect(&real).expect("inspect real").project_name,
+            "proj"
+        );
+        assert_eq!(
+            inspect::inspect(&out).expect("inspect link").project_name,
+            "proj"
+        );
+    }
+
+    /// A symlink to nothing is followed, as `File::create` did: the target is
+    /// created and the link stays.
+    #[cfg(unix)]
+    #[test]
+    fn test_create_follows_a_dangling_symlinked_output() {
+        let dir = TempDir::new().expect("tempdir");
+        let root = dir.path().join("proj");
+        fs::create_dir_all(&root).expect("mkdir");
+        touch(&root.join("a.txt"), "a");
+        fs::create_dir_all(dir.path().join("elsewhere")).expect("mkdir");
+        let out = dir.path().join("proj.pack");
+        // Relative, so it is resolved against the link's own directory.
+        std::os::unix::fs::symlink("elsewhere/new.pack", &out).expect("symlink");
+
+        create(&CreateOptions::new(&root, &out, "0.13.3")).expect("create");
+
+        assert!(
+            fs::symlink_metadata(&out)
+                .expect("stat")
+                .file_type()
+                .is_symlink()
+        );
+        let new = dir.path().join("elsewhere/new.pack");
+        assert_eq!(
+            inspect::inspect(&new).expect("inspect").project_name,
+            "proj"
+        );
+    }
+
+    /// An archive that is replaced keeps its permissions.
+    #[cfg(unix)]
+    #[test]
+    fn test_create_keeps_the_mode_of_an_existing_archive() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().expect("tempdir");
+        let root = dir.path().join("proj");
+        fs::create_dir_all(&root).expect("mkdir");
+        touch(&root.join("a.txt"), "a");
+        let out = dir.path().join("proj.pack");
+        fs::write(&out, b"old").expect("write");
+        fs::set_permissions(&out, fs::Permissions::from_mode(0o640)).expect("chmod");
+
+        create(&CreateOptions::new(&root, &out, "0.13.3")).expect("create");
+
+        let mode = fs::metadata(&out).expect("stat").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640);
     }
 
     fn read_all(reader: &mut impl Read) -> Vec<u8> {

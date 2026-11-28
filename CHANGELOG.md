@@ -84,6 +84,13 @@ All notable changes to this project will be documented in this file.
   archive at the output path, whose intact manifest made `inspect` report it
   as fine, and truncated any archive already there; now the output path holds
   either the previous archive or the complete new one (#4).
+- `pack create`: a staging file (`.<name>.pack.XXXXXX.partial`) left behind by
+  an interrupted run is no longer packed by the next run, and is recorded as
+  skipped noise. A symlinked output path is written through instead of being
+  replaced, and an existing archive's mode is kept when it is replaced. The
+  archive is replaced by rename rather than rewritten in place, so a read-only
+  archive is replaced, other hard links to it keep the old contents, and its
+  owner is not carried over (#4).
 - `pack create` no longer corrupts the archive when a file shrinks or grows
   while it is being read. The tar header took the file's size at open time and
   the body was copied until the file ended, so a file that changed in between

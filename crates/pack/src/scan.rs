@@ -373,6 +373,16 @@ pub fn scan_with(root: &Path, rules: &PackRules) -> Result<Scan, PackError> {
             continue;
         }
 
+        // A staging file a killed `create` left behind: the default output
+        // lands in the root, so the next run would pack it.
+        if entry.file_type().is_file() && crate::create::is_staging_name(&name) {
+            scan.skipped_noise.push(SkipRecord {
+                path: rel,
+                reason: "partial archive left by an interrupted pack".to_string(),
+            });
+            continue;
+        }
+
         match EntryClass::of(entry.file_type()) {
             // Neither opened nor looked at by the secret rules: there is no
             // content for a rule to be about, and opening a fifo would block.
@@ -918,6 +928,31 @@ mod tests {
         let noise: Vec<&str> = scan.skipped_noise.iter().map(|s| s.path.as_str()).collect();
         assert_eq!(noise, vec![".DS_Store", "sub/.DS_Store"]);
         assert!(scan.skipped_noise[0].reason.contains(".DS_Store"));
+    }
+
+    /// A staging file left by an interrupted run is not packed, and is
+    /// recorded; look-alikes without the full shape are still packed.
+    #[test]
+    fn test_leftover_staging_file_is_skipped_but_recorded() {
+        let dir = TempDir::new().expect("tempdir");
+        let root = dir.path();
+        touch(&root.join(".proj.pack.ab12Cd.partial"));
+        touch(&root.join(".notes.partial"));
+        touch(&root.join("x.pack.partial"));
+        touch(&root.join("keep.txt"));
+
+        let scan = scan(root).expect("scan should succeed");
+
+        let packed = rels(&scan);
+        assert!(!packed.iter().any(|p| p.contains(".proj.pack.")));
+        assert!(packed.contains(&".notes.partial".to_string()));
+        assert!(packed.contains(&"x.pack.partial".to_string()));
+        assert_eq!(scan.skipped_noise.len(), 1);
+        assert_eq!(scan.skipped_noise[0].path, ".proj.pack.ab12Cd.partial");
+        assert_eq!(
+            scan.skipped_noise[0].reason,
+            "partial archive left by an interrupted pack"
+        );
     }
 
     /// Symlinks are recorded individually and packed as links.
