@@ -27,6 +27,10 @@ jobs:
           rustup toolchain install stable --profile minimal --component rustfmt --component clippy
           rustup default stable
 
+      # The recipe tests run the real `just`; the runner image has none.
+      - name: Install just
+        run: cargo install just --locked --version 1.58.0
+
       - name: Format
         run: cargo fmt --all -- --check
 
