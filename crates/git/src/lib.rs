@@ -265,34 +265,41 @@ pub(crate) const TIMEOUT_NETWORK: Duration = Duration::from_secs(60);
 mod tests {
     use super::*;
 
-    /// A pathologically short timeout should return an anyhow Error whose
-    /// message contains the `timed out after {}s` literal. This is the
+    /// A git invocation that cannot finish before the timeout: a one-off
+    /// alias that runs `sleep`. Racing a tiny timeout against a fast command
+    /// such as `git version` is not reliable — on a quick machine git exits
+    /// before the timer's first tick and the call succeeds.
+    const HANGING_GIT: &[&str] = &["-c", "alias.lds-test-hang=!sleep 30", "lds-test-hang"];
+    const SHORT_TIMEOUT: Duration = Duration::from_millis(50);
+
+    /// A timeout that trips should return an anyhow Error whose message
+    /// contains the `timed out after {}s` literal. This is the
     /// grep-cross-check for the message contract (Acceptance 8) — the same
     /// path fetch / ls-remote take on network hang, exercised without an
     /// actually hanging endpoint.
     #[tokio::test]
     async fn git_cmd_reports_timeout_with_literal_message() {
         let tmp = std::env::temp_dir();
-        let err = git_cmd(&tmp, &["version"], Duration::from_nanos(1))
+        let err = git_cmd(&tmp, HANGING_GIT, SHORT_TIMEOUT)
             .await
-            .expect_err("nanosecond timeout must trip");
+            .expect_err("a hanging git must time out");
         let msg = err.to_string();
         assert!(
             msg.contains("timed out after"),
             "expected 'timed out after' literal, got: {msg}"
         );
         assert!(
-            msg.contains("git version"),
-            "expected subcommand name in message, got: {msg}"
+            msg.contains("git -c"),
+            "expected the first argument as the label in message, got: {msg}"
         );
     }
 
     #[tokio::test]
     async fn git_cmd_combined_reports_timeout_with_literal_message() {
         let tmp = std::env::temp_dir();
-        let err = git_cmd_combined(&tmp, &["version"], Duration::from_nanos(1))
+        let err = git_cmd_combined(&tmp, HANGING_GIT, SHORT_TIMEOUT)
             .await
-            .expect_err("nanosecond timeout must trip");
+            .expect_err("a hanging git must time out");
         assert!(
             err.to_string().contains("timed out after"),
             "expected 'timed out after' literal, got: {err}"
