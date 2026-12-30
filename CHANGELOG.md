@@ -16,6 +16,12 @@ All notable changes to this project will be documented in this file.
 
 ### Security
 
+## [0.25.1] - 2026-12-30
+
+### Fixed
+
+- **Each published crate now carries the README**, so crates.io shows one.
+
 ## [0.25.0] - 2026-11-28
 
 ### Added
