@@ -1,5 +1,6 @@
 [package]
 name = "lds-publicity"
+readme.workspace = true
 description = "Publicity classifier for local-develop-server (lds) — per-platform PUBLIC/PRIVATE/INTERNAL/LOCAL/FORKED/AMBIGUOUS/UNKNOWN detection across github / crates / etc."
 version.workspace = true
 edition.workspace = true

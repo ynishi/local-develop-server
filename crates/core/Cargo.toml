@@ -1,5 +1,6 @@
 [package]
 name = "lds-core"
+readme.workspace = true
 description = "Session state and configuration primitives for local-develop-server (lds)"
 version.workspace = true
 edition.workspace = true

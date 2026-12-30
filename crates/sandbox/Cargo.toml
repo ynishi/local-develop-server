@@ -1,5 +1,6 @@
 [package]
 name = "lds-sandbox"
+readme.workspace = true
 description = "Sandbox module for local-develop-server (lds) — file-scoped read/append with snapshot and rollback"
 version.workspace = true
 edition.workspace = true

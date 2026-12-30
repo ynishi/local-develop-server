@@ -1,5 +1,6 @@
 [package]
 name = "lds-pack"
+readme.workspace = true
 description = "Pack module for local-develop-server (lds) — bundle a whole project (.git plus untracked local assets) into a single portable archive"
 version.workspace = true
 edition.workspace = true

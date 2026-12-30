@@ -1,5 +1,6 @@
 [package]
 name = "lds-git"
+readme.workspace = true
 description = "Git module for local-develop-server (lds) — git2-rs backed read/write with session-scoped write safety"
 version.workspace = true
 edition.workspace = true

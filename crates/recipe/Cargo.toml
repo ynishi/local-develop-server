@@ -1,5 +1,6 @@
 [package]
 name = "lds-recipe"
+readme.workspace = true
 description = "Recipe module for local-develop-server (lds) — just CLI wrapper with dotenv-style resolve chain"
 version.workspace = true
 edition.workspace = true

@@ -1,5 +1,6 @@
 [package]
 name = "lds-session"
+readme.workspace = true
 description = "Session lifecycle primitives for local-develop-server (lds)"
 version.workspace = true
 edition.workspace = true

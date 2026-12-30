@@ -1,5 +1,6 @@
 [package]
 name = "lds-router"
+readme.workspace = true
 description = "MCP proxy routing: subprocess-backed upstream route registry for local-develop-server (lds)"
 version.workspace = true
 edition.workspace = true
