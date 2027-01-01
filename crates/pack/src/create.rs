@@ -490,7 +490,7 @@ fn build_manifest(root: &Path, scanned: &Scan, lds_version: &str, rules: &PackRu
 
     Manifest {
         format_version: PACK_FORMAT_VERSION,
-        created_at: chrono::Utc::now().to_rfc3339(),
+        created_at: jiff::Timestamp::now().to_string(),
         source_root: root.to_string_lossy().into_owned(),
         project_name,
         lds_version: lds_version.to_string(),
@@ -1740,6 +1740,11 @@ mod tests {
         assert!(out.is_file(), "archive should exist");
         assert!(report.compressed_bytes > 0);
         assert_eq!(report.manifest.project_name, "proj");
+        let created_at = &report.manifest.created_at;
+        assert!(created_at.ends_with('Z'), "not a UTC time: {created_at}");
+        created_at
+            .parse::<jiff::Timestamp>()
+            .expect("created_at is an RFC 3339 time");
         assert_eq!(report.manifest.format_version, PACK_FORMAT_VERSION);
 
         let read_back = inspect::inspect(&out).expect("inspect");

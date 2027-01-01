@@ -34,7 +34,11 @@ serde_json = "1"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-rmcp = { version = "3.5.1", features = [
+# The default features are off because they include `chrono`, which is
+# unmaintained (RUSTSEC-2026-0543). 3.12 is the first version that can do without it.
+rmcp = { version = "3.12", default-features = false, features = [
+    "base64",
+    "macros",
     "server",
     "transport-io",
     "client",
@@ -54,7 +58,7 @@ zstd = "0.13"
 walkdir = "2"
 glob = "0.3"
 libc = "0.2"
-chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+jiff = { version = "1.2", default-features = false, features = ["std"] }
 # Pinned exactly: a cryptographic crate is upgraded on purpose, after reading
 # its changelog and advisories, never by a routine `cargo update`.
 sha2 = { version = "=0.11.2", default-features = false }
