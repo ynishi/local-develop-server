@@ -387,8 +387,9 @@ fn parse_since_string(s: &str) -> Result<i64, String> {
     if let Ok(n) = trimmed.parse::<i64>() {
         return Ok(n);
     }
-    chrono::DateTime::parse_from_rfc3339(trimmed)
-        .map(|dt| dt.timestamp())
+    trimmed
+        .parse::<jiff::Timestamp>()
+        .map(|t| t.as_second())
         .map_err(|e| format!("since: not a valid unix epoch or RFC 3339 timestamp: {e}"))
 }
 
@@ -3651,5 +3652,13 @@ mod tests {
     fn parse_since_string_rejects_garbage() {
         assert!(parse_since_string("yesterday").is_err());
         assert!(parse_since_string("2026-99-99T00:00:00Z").is_err());
+    }
+
+    /// A time with no offset names no instant, so it is refused and not read as
+    /// UTC or local time.
+    #[test]
+    fn parse_since_string_rejects_a_time_without_an_offset() {
+        assert!(parse_since_string("2026-07-14T00:00:00").is_err());
+        assert!(parse_since_string("2026-07-14").is_err());
     }
 }

@@ -8,6 +8,18 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- Times are handled by `jiff` instead of `chrono`, which is unmaintained
+  (RUSTSEC-2026-0543), and `rmcp` moves to 3.17 without its `chrono` feature, so
+  `chrono` is no longer in the dependency tree. A pack's `created_at` is now
+  written with `Z` instead of `+00:00`; both are RFC 3339 and older archives
+  read as before.
+- `since` of `git_log` also accepts ISO 8601 forms beyond RFC 3339, such as a
+  time without seconds or an offset written `+0900`. A time without an offset is
+  still refused.
+- With the newer `rmcp`, the output schemas of the `pack_*` tools list as
+  required every field the tools always write, and `prompts/list`, which lds
+  never offered, answers "method not found" instead of an empty list.
+
 ### Deprecated
 
 ### Removed

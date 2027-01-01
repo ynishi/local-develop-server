@@ -38,7 +38,7 @@ crates/
 ├── pack/    lds-pack     Whole-project archives (`pack_*` MCP tools + `lds pack` CLI)
 ├── router/  lds-router   Upstream MCP routing and re-export
 ├── publicity/ lds-publicity  Repository visibility probing
-└── lds/     lds          MCP binary (rmcp v3.5, stdio transport)
+└── lds/     lds          MCP binary (rmcp v3, stdio transport)
 ```
 
 ## Session

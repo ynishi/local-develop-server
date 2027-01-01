@@ -379,7 +379,7 @@ fn cmd_pack_create(
 
     let out = match out {
         Some(raw) => resolve_arg_path(&raw)?,
-        None => default_pack_name(&root),
+        None => default_pack_name(&root, &jiff::ZonedDateTime::now()),
     };
 
     let global = overrides_from_config(&Config::load_or_default());
@@ -987,12 +987,13 @@ fn resolve_arg_path(raw: &str) -> Result<PathBuf> {
 }
 
 /// Default archive name: `<project>-<timestamp>.pack` in the current directory.
-fn default_pack_name(root: &Path) -> PathBuf {
+/// The timestamp is the wall clock time of `now` in its own time zone.
+fn default_pack_name(root: &Path, now: &jiff::ZonedDateTime) -> PathBuf {
     let name = root
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "project".to_string());
-    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let stamp = now.strftime("%Y%m%d-%H%M%S");
     PathBuf::from(format!("{name}-{stamp}.pack"))
 }
 
@@ -1043,6 +1044,16 @@ fn cmd_remove(raw: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The name carries the local time, not UTC: here the two differ in the date.
+    #[test]
+    fn test_default_pack_name_uses_local_time() {
+        let now: jiff::ZonedDateTime = "2026-07-14T08:05:06+09:00[+09:00]".parse().expect("time");
+        assert_eq!(
+            default_pack_name(Path::new("/work/my-app"), &now),
+            PathBuf::from("my-app-20260714-080506.pack")
+        );
+    }
 
     /// Every outcome, with and without `--exit-code`: the default stays what it
     /// was (0 for anything that succeeded), the flag adds 3 for attention, and a

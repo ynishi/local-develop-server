@@ -34,7 +34,7 @@ rmcp.workspace = true
 schemars.workspace = true
 clap.workspace = true
 dirs.workspace = true
-chrono.workspace = true
+jiff = { workspace = true, features = ["tz-system", "tzdb-bundle-platform", "tzdb-zoneinfo"] }
 
 [dev-dependencies]
 tempfile.workspace = true
